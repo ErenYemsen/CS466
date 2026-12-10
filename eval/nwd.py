@@ -51,7 +51,7 @@ def compute_nwd_matrix_np(
     boxes2: np.ndarray,
     C: float = 6.0,
     box_format: BoxFormat = "xyxy",
-    eps: float = 1e-7,
+    eps: float = 0.0,
 ) -> np.ndarray:
     """Compute pairwise NWD similarity matrix of shape ``(N, M)`` in ``(0, 1]``."""
     b1 = _to_cxcywh_np(boxes1, box_format)
