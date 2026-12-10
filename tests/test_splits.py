@@ -1,0 +1,112 @@
+"""Pure-stdlib unit tests for deterministic sequence splitting and pair building."""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from data.splits import (
+    build_two_frame_pairs,
+    create_mist_split,
+    create_sequence_split,
+    discover_sequences,
+    load_split_manifest,
+    save_split_manifest,
+)
+
+
+class TestSplits(unittest.TestCase):
+    def test_create_mist_split_counts_determinism_and_disjoint(self) -> None:
+        train_seqs = [f"train_seq_{i:03d}" for i in range(78)]
+        test_seqs = [f"test_seq_{i:03d}" for i in range(42)]
+
+        m1 = create_mist_split(train_seqs, test_seqs, val_ratio=0.15, seed=42)
+        m2 = create_mist_split(train_seqs, test_seqs, val_ratio=0.15, seed=42)
+
+        self.assertEqual(m1, m2)
+        self.assertEqual(m1["counts"]["val"], 12)
+        self.assertEqual(m1["counts"]["train"], 66)
+        self.assertEqual(m1["counts"]["test"], 42)
+
+        s_train = set(m1["splits"]["train"])
+        s_val = set(m1["splits"]["val"])
+        s_test = set(m1["splits"]["test"])
+        self.assertTrue(s_train.isdisjoint(s_val))
+        self.assertTrue(s_train.isdisjoint(s_test))
+        self.assertTrue(s_val.isdisjoint(s_test))
+        self.assertEqual(s_train | s_val, set(train_seqs))
+        self.assertEqual(s_test, set(test_seqs))
+
+    def test_create_sequence_split_proportions_and_stratification(self) -> None:
+        seqs = []
+        scene_map = {}
+        for scene_idx in range(10):
+            for seq_idx in range(10):
+                name = f"scene{scene_idx:02d}_seq{seq_idx:02d}"
+                seqs.append(name)
+                scene_map[name] = f"scene_{scene_idx:02d}"
+
+        manifest = create_sequence_split(
+            seqs,
+            train_ratio=0.70,
+            val_ratio=0.15,
+            test_ratio=0.15,
+            seed=42,
+            scene_map=scene_map,
+        )
+
+        self.assertEqual(manifest["counts"]["train"], 70)
+        self.assertEqual(manifest["counts"]["val"], 15)
+        self.assertEqual(manifest["counts"]["test"], 15)
+
+        s_train = set(manifest["splits"]["train"])
+        s_val = set(manifest["splits"]["val"])
+        s_test = set(manifest["splits"]["test"])
+        self.assertTrue(s_train.isdisjoint(s_val))
+        self.assertTrue(s_train.isdisjoint(s_test))
+        self.assertTrue(s_val.isdisjoint(s_test))
+        self.assertEqual(len(s_train | s_val | s_test), 100)
+
+    def test_build_two_frame_pairs(self) -> None:
+        frames = ["000.png", "001.png", "002.png"]
+        pairs = build_two_frame_pairs(frames)
+        self.assertEqual(
+            pairs,
+            [
+                ("000.png", "000.png", 0),
+                ("000.png", "001.png", 1),
+                ("001.png", "002.png", 2),
+            ],
+        )
+        self.assertEqual(build_two_frame_pairs([]), [])
+
+    def test_discover_and_manifest_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for seq in ("seq_1", "seq_2"):
+                img_dir = root / seq / "images"
+                img_dir.mkdir(parents=True)
+                for idx in (1, 2, 10):
+                    (img_dir / f"{idx}.png").write_bytes(b"")
+
+            discovered = discover_sequences(root)
+            self.assertEqual(list(discovered.keys()), ["seq_1", "seq_2"])
+            self.assertEqual(
+                discovered["seq_1"],
+                ["seq_1/images/1.png", "seq_1/images/2.png", "seq_1/images/10.png"],
+            )
+
+            manifest = create_sequence_split(
+                [f"s{i}" for i in range(20)],
+                train_ratio=0.70,
+                val_ratio=0.15,
+                test_ratio=0.15,
+                seed=7,
+            )
+            out_json = root / "splits" / "test_split.json"
+            save_split_manifest(manifest, out_json)
+            loaded = load_split_manifest(out_json)
+            self.assertEqual(loaded, manifest)
+
+
+if __name__ == "__main__":
+    unittest.main()

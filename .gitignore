@@ -1,0 +1,26 @@
+# Python / OS / IDE
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.DS_Store
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# Datasets, archives, weights & experiment outputs (keep in Google Drive)
+data_raw/
+datasets/
+third_party/
+outputs/
+runs/
+checkpoints/
+logs/
+*.pth
+*.pt
+*.onnx
+*.zip
+*.tar
+*.tar.gz
+*.tgz

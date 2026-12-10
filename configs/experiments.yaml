@@ -1,0 +1,116 @@
+# CS 466 - Adapting StreamYOLO for Multiframe Small Target Detection
+# Central experiment configuration shared across data, model, and eval scripts.
+
+seed: 42
+
+datasets:
+  mist:
+    name: MIST
+    type: synthetic
+    official_train_sequences: 78
+    official_test_sequences: 42
+    val_ratio_from_train: 0.15  # ~12 val / 66 train sequences + 42 test sequences
+    split_file: splits/mist_split.json
+  irdst_real:
+    name: IRDST-real
+    type: real
+    total_frames: 40650
+    total_sequences: 1760
+    total_scenes: 85
+    split_ratios:
+      train: 0.70
+      val: 0.15
+      test: 0.15
+    sequence_wise: true
+    split_file: splits/irdst_real_split.json
+
+preprocessing:
+  channels: 3
+  repeat_gray_to_rgb: true
+  first_frame_pair_mode: duplicate  # t=0 pairs (f_0, f_0); t>0 pairs (f_{t-1}, f_t)
+  target_frame: current             # offline detection on frame t instead of t+1 forecasting
+  mask_connectivity: 8
+  min_target_area: 1
+  box_pad_px: 0
+
+evaluation:
+  criteria:
+    center_dist_thresh_px: 3.0
+    low_iou_thresh: 0.1
+    nwd_thresh: 0.5
+  nwd_c: 6.0                        # Tuned for 1-10 px IRSTD targets (ablate: 4.0, 6.0, 8.0, 12.8)
+  scr_analysis:
+    bins: [0.0, 2.0, 5.0, 10.0, .inf]
+    bg_margin_px: 10
+    guard_margin_px: 2
+
+benchmark:
+  batch_size: 1
+  warmup_iters: 30
+  measure_iters: 200
+  use_fp16: false
+  target_device: T4                 # Standardize final FPS comparison on the same GPU type
+
+streamyolo_experiments:
+  streamyolo_s_vanilla:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: iou
+    use_nwd_in_simota: false
+    attention: none
+    trend_aware_loss: false         # Disabled initially for current-frame (t) detection
+  streamyolo_s_nwd:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: nwd
+    nwd_c: 6.0
+    use_nwd_in_simota: true
+    attention: none
+    trend_aware_loss: false
+  streamyolo_s_nwd_hybrid:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: hybrid_nwd_iou
+    nwd_weight: 0.7
+    nwd_c: 6.0
+    use_nwd_in_simota: true
+    attention: none
+    trend_aware_loss: false
+  streamyolo_s_nwd_cbam:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: nwd
+    nwd_c: 6.0
+    use_nwd_in_simota: true
+    attention: cbam
+    attention_locations: [backbone_c2, backbone_c3, dfp_out]
+  streamyolo_s_nwd_coordatt:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: nwd
+    nwd_c: 6.0
+    use_nwd_in_simota: true
+    attention: coordatt
+    attention_locations: [backbone_c2, backbone_c3, dfp_out]
+  streamyolo_s_nwd_simam:
+    backbone: streamyolo_s
+    pretrained: StreamYOLO-s (RGB)
+    loss: nwd
+    nwd_c: 6.0
+    use_nwd_in_simota: true
+    attention: simam
+    attention_locations: [backbone_c2, backbone_c3, dfp_out]
+
+baselines:
+  dna_net:
+    repo: https://github.com/XinyiYing/BasicIRSTD
+    input_type: single_frame
+    output_type: pixel_mask
+  istdu_net:
+    repo: https://github.com/XinyiYing/BasicIRSTD
+    input_type: single_frame
+    output_type: pixel_mask
+  mist_net:
+    repo: https://github.com/ShuCvlab/MIST
+    input_type: multi_frame
+    output_type: pixel_mask
