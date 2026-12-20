@@ -1,0 +1,10 @@
+run_name,source,backbone,loss,nwd_c,nwd_weight,use_nwd_in_simota,attention,attention_locations,seed,Pd,Fa_per_frame,center_dist_px,low_iou_pd,nwd_pd,params_m,flops_g,fps_t4,notes
+streamyolo_s_vanilla,config,streamyolo_s,iou,,,false,none,,42,,,,,,,,,baseline (IoU loss)
+streamyolo_s_nwd_c4,config_comment,streamyolo_s,nwd,4.0,,true,none,,42,,,,,,,,nwd_c sweep
+streamyolo_s_nwd_c6,config,streamyolo_s,nwd,6.0,,true,none,,42,,,,,,,,nwd_c sweep (config default)
+streamyolo_s_nwd_c8,config_comment,streamyolo_s,nwd,8.0,,true,none,,42,,,,,,,,nwd_c sweep
+streamyolo_s_nwd_c12.8,config_comment,streamyolo_s,nwd,12.8,,true,none,,42,,,,,,,,nwd_c sweep
+streamyolo_s_nwd_hybrid,config,streamyolo_s,hybrid_nwd_iou,6.0,0.7,true,none,,42,,,,,,,,hybrid loss
+streamyolo_s_nwd_cbam,config,streamyolo_s,nwd,6.0,,true,cbam,"backbone_c2;backbone_c3;dfp_out",42,,,,,,,,attention ablation
+streamyolo_s_nwd_coordatt,config,streamyolo_s,nwd,6.0,,true,coordatt,"backbone_c2;backbone_c3;dfp_out",42,,,,,,,,attention ablation
+streamyolo_s_nwd_simam,config,streamyolo_s,nwd,6.0,,true,simam,"backbone_c2;backbone_c3;dfp_out",42,,,,,,,,attention ablation
