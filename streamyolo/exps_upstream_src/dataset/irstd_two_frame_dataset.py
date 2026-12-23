@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from data.mask_to_bbox import gray_to_3ch, mask_to_boxes
-from data.splits import build_two_frame_pairs, load_split_manifest
+from data.splits import build_two_frame_pairs, get_sequence_frames_and_masks, load_split_manifest
 
 
 class IRSTDTwoFrameDataset:
@@ -64,9 +64,11 @@ class IRSTDTwoFrameDataset:
 
         # (prev_rel, curr_rel, frame_idx) for every frame of every sequence in the split.
         self.pairs: list[tuple[str, str, int]] = []
+        self.mask_paths: list[str] = []
         for seq in manifest["splits"][split]:
-            frames = manifest["frames"][seq]
+            frames, masks = get_sequence_frames_and_masks(manifest, seq)
             self.pairs.extend(build_two_frame_pairs(frames))
+            self.mask_paths.extend(masks)
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -79,10 +81,11 @@ class IRSTDTwoFrameDataset:
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         prev_rel, curr_rel, frame_idx = self.pairs[index]
+        mask_rel = self.mask_paths[index]
 
         prev_gray = self._read_gray(self.image_root / prev_rel)
         curr_gray = self._read_gray(self.image_root / curr_rel)
-        mask_gray = self._read_gray(self.mask_root / curr_rel)
+        mask_gray = self._read_gray(self.mask_root / mask_rel)
 
         if mask_gray.shape != curr_gray.shape:
             raise ValueError(
