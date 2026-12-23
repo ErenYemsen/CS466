@@ -334,3 +334,59 @@ def evaluate_all_criteria(
         name: {**ev.compute(), "per_target_records": ev.per_target_records}
         for name, ev in evaluators.items()
     }
+
+
+DEFAULT_THRESHOLD_SWEEP: tuple[float, ...] = (0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.7)
+
+
+def sweep_score_thresholds(
+    frame_records: Sequence[Mapping[str, Any]],
+    thresholds: Sequence[float] = DEFAULT_THRESHOLD_SWEEP,
+    criterion: MatchCriterion = "center_distance",
+    match_threshold: float = 3.0,
+    nwd_c: float = 6.0,
+    select_by: Literal["f1", "Pd"] = "f1",
+    max_fa_per_frame: float | None = None,
+) -> dict[str, Any]:
+    """Sweep confidence/score thresholds on validation records and pick the best one."""
+    if not thresholds:
+        raise ValueError("thresholds must not be empty")
+
+    sweep_rows: list[dict[str, Any]] = []
+    for thr in thresholds:
+        ev = BoxDetectionEvaluator(
+            criterion=criterion,
+            threshold=match_threshold,
+            nwd_c=nwd_c,
+            score_threshold=float(thr),
+        )
+        for rec in frame_records:
+            ev.update(
+                image_id=str(rec["image_id"]),
+                height=int(rec["height"]),
+                width=int(rec["width"]),
+                gt_boxes=rec["gt_boxes"],
+                pred_boxes=rec["pred_boxes"],
+                pred_scores=rec.get("pred_scores"),
+            )
+        metrics = ev.compute()
+        sweep_rows.append({"score_threshold": float(thr), **metrics})
+
+    candidates = sweep_rows
+    if max_fa_per_frame is not None:
+        filtered = [r for r in sweep_rows if r["Fa_per_frame"] <= max_fa_per_frame]
+        if filtered:
+            candidates = filtered
+
+    if select_by == "f1":
+        best = max(candidates, key=lambda r: (r["f1"], r["Pd"], -r["Fa_per_frame"]))
+    elif select_by == "Pd":
+        best = max(candidates, key=lambda r: (r["Pd"], -r["Fa_per_frame"], r["f1"]))
+    else:
+        raise ValueError(f"Unsupported select_by: {select_by}")
+
+    return {
+        "best_threshold": float(best["score_threshold"]),
+        "best_metrics": best,
+        "sweep": sweep_rows,
+    }

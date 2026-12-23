@@ -5,10 +5,13 @@ import tempfile
 import unittest
 
 from data.splits import (
+    align_sequence_masks,
     build_two_frame_pairs,
     create_mist_split,
     create_sequence_split,
+    discover_mask_sequences,
     discover_sequences,
+    get_sequence_frames_and_masks,
     load_split_manifest,
     save_split_manifest,
 )
@@ -106,6 +109,47 @@ class TestSplits(unittest.TestCase):
             save_split_manifest(manifest, out_json)
             loaded = load_split_manifest(out_json)
             self.assertEqual(loaded, manifest)
+
+    def test_discover_and_align_masks_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for seq in ("seq_1", "seq_2"):
+                img_dir = root / seq / "images"
+                mask_dir = root / seq / "masks"
+                img_dir.mkdir(parents=True)
+                mask_dir.mkdir(parents=True)
+                for idx in (1, 2, 10):
+                    (img_dir / f"{idx}.jpg").write_bytes(b"")
+                    (mask_dir / f"{idx}.png").write_bytes(b"")
+
+            frames = discover_sequences(root)
+            masks = discover_mask_sequences(root, require_explicit_subdir=True)
+            aligned = align_sequence_masks(frames, masks)
+
+            self.assertEqual(
+                frames["seq_1"],
+                ["seq_1/images/1.jpg", "seq_1/images/2.jpg", "seq_1/images/10.jpg"],
+            )
+            self.assertEqual(
+                aligned["seq_1"],
+                ["seq_1/masks/1.png", "seq_1/masks/2.png", "seq_1/masks/10.png"],
+            )
+
+            manifest = {
+                "splits": {"train": ["seq_1"], "val": ["seq_2"], "test": []},
+                "frames": frames,
+                "masks": aligned,
+            }
+            out_json = save_split_manifest(manifest, root / "split.json")
+            loaded = load_split_manifest(out_json)
+            f_list, m_list = get_sequence_frames_and_masks(loaded, "seq_1")
+            self.assertEqual(f_list, frames["seq_1"])
+            self.assertEqual(m_list, aligned["seq_1"])
+
+            # Backwards compatibility when manifest has frames only
+            frames_only = {"splits": {"train": ["seq_1"], "val": [], "test": []}, "frames": frames}
+            f_fb, m_fb = get_sequence_frames_and_masks(frames_only, "seq_1")
+            self.assertEqual(f_fb, m_fb)
 
 
 if __name__ == "__main__":

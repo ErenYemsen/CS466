@@ -128,6 +128,62 @@ class TestCoreNumPy(unittest.TestCase):
         self.assertEqual(binned[-1]["tp"], 1)
         self.assertEqual(binned[-1]["miss_rate"], 0.0)
 
+    def test_threshold_sweep_and_reporting(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from eval.metrics import sweep_score_thresholds
+        from eval.reporting import generate_comparison_report, save_run_result_json
+
+        records = [
+            {
+                "image_id": "seq1/000",
+                "height": 64,
+                "width": 64,
+                "gt_boxes": [[10.0, 10.0, 12.0, 12.0]],
+                "pred_boxes": [[10.0, 10.0, 12.0, 12.0], [40.0, 40.0, 42.0, 42.0]],
+                "pred_scores": [0.18, 0.06],
+            }
+        ]
+        sweep = sweep_score_thresholds(records, thresholds=(0.05, 0.1, 0.15, 0.25))
+        self.assertEqual(sweep["best_threshold"], 0.1)
+        self.assertAlmostEqual(sweep["best_metrics"]["f1"], 1.0, places=6)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            res_dir = tmp / "results"
+            out_dir = tmp / "report"
+            sample_result = {
+                "run_name": "streamyolo_s_nwd",
+                "dataset": "MIST",
+                "threshold": 0.1,
+                "meta": {
+                    "model_family": "streamyolo",
+                    "backbone": "streamyolo_s",
+                    "loss": "nwd",
+                    "nwd_c": 6.0,
+                    "use_nwd_in_simota": True,
+                    "attention": "none",
+                    "seed": 42,
+                },
+                "metrics": {
+                    "center_distance": {"Pd": 0.9, "Fa_per_frame": 0.1, "Fa_pixel_rate": 1e-5, "mean_center_dist_px": 0.8},
+                    "low_iou": {"Pd": 0.85},
+                    "nwd": {"Pd": 0.88},
+                },
+                "scr_analysis": [
+                    {"bin_label": "[0, 2)", "miss_rate": 0.3, "count": 10},
+                    {"bin_label": "[2, 5)", "miss_rate": 0.1, "count": 10},
+                ],
+                "benchmark": {"params_m": 9.0, "flops_g": 18.2, "fps": 120.5},
+            }
+            save_run_result_json(sample_result, res_dir / "streamyolo_s_nwd_eval.json")
+            summary = generate_comparison_report(res_dir, out_dir)
+            self.assertEqual(summary["num_runs"], 1)
+            self.assertTrue((out_dir / "experiment_log.csv").exists())
+            self.assertTrue((out_dir / "summary_table.md").exists())
+            self.assertTrue((out_dir / "scr_comparison.png").exists())
+            self.assertTrue((out_dir / "pd_vs_fps.png").exists())
+
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "PyTorch and NumPy are required for NWDLoss tests")
 class TestNWDTorch(unittest.TestCase):

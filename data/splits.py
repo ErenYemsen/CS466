@@ -1,4 +1,4 @@
-"""Deterministic sequence-wise dataset splitting and two-frame pair builders.
+"""Deterministic sequence-wise dataset splitting and frame/mask pair builders.
 
 Uses only Python standard library modules so split manifests can be generated
 and verified in any environment without heavy ML dependencies.
@@ -15,6 +15,8 @@ import re
 from typing import Any, Mapping, Sequence
 
 DEFAULT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+IMAGE_SUBDIR_CANDIDATES = ("images", "img", "imgs", "frames")
+MASK_SUBDIR_CANDIDATES = ("masks", "mask", "gt", "gts", "labels", "annotations")
 
 
 def _natural_sort_key(text: str) -> list[int | str]:
@@ -23,14 +25,37 @@ def _natural_sort_key(text: str) -> list[int | str]:
     return [int(part) if part.isdigit() else part.lower() for part in parts]
 
 
+def _collect_files(
+    search_dir: Path,
+    root: Path,
+    ext_set: set[str],
+    exclude_dirs: set[str] | None = None,
+) -> list[str]:
+    excluded = {d.lower() for d in (exclude_dirs or set())}
+    files: list[str] = []
+    for p in search_dir.rglob("*"):
+        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in ext_set:
+            continue
+        rel_from_search = p.relative_to(search_dir)
+        if excluded and any(part.lower() in excluded for part in rel_from_search.parts[:-1]):
+            continue
+        files.append(p.relative_to(root).as_posix())
+    files.sort(key=lambda rel: _natural_sort_key(Path(rel).name))
+    return files
+
+
 def discover_sequences(
     root_dir: str | Path,
     image_exts: tuple[str, ...] = DEFAULT_IMAGE_EXTS,
+    subdir_candidates: tuple[str, ...] = IMAGE_SUBDIR_CANDIDATES,
+    exclude_subdirs: tuple[str, ...] = MASK_SUBDIR_CANDIDATES,
 ) -> dict[str, list[str]]:
-    """Discover sequence subdirectories and return sorted relative frame paths.
+    """Discover sequence subdirectories and return naturally sorted POSIX relative paths.
 
     Supports both flat sequence folders (``root/seq_01/*.png``) and nested
     frame folders (``root/seq_01/images/*.png`` or ``root/seq_01/img/*.png``).
+    When ``root/seq_01`` contains both an image subfolder and a mask subfolder,
+    mask subfolders are excluded from image discovery.
     """
     root = Path(root_dir)
     if not root.exists():
@@ -43,24 +68,106 @@ def discover_sequences(
         if not entry.is_dir() or entry.name.startswith("."):
             continue
 
-        # Prefer an explicit image subfolder if present alongside masks.
         search_dir = entry
-        for candidate in ("images", "img", "imgs", "frames"):
+        matched_explicit = False
+        for candidate in subdir_candidates:
+            sub = entry / candidate
+            if sub.is_dir():
+                search_dir = sub
+                matched_explicit = True
+                break
+
+        files = _collect_files(
+            search_dir,
+            root=root,
+            ext_set=ext_set,
+            exclude_dirs=None if matched_explicit else set(exclude_subdirs),
+        )
+        if files:
+            sequences[entry.name] = files
+
+    return sequences
+
+
+def discover_mask_sequences(
+    root_dir: str | Path,
+    image_exts: tuple[str, ...] = DEFAULT_IMAGE_EXTS,
+    require_explicit_subdir: bool = False,
+) -> dict[str, list[str]]:
+    """Discover per-sequence mask files under ``root_dir``.
+
+    When ``require_explicit_subdir=True`` (used when masks live alongside images
+    inside the same dataset root), only sequence folders that contain a recognized
+    mask subfolder (e.g. ``masks/``, ``mask/``, ``gt/``) are collected.
+    When ``require_explicit_subdir=False`` (used with a dedicated ``--mask-root``),
+    flat sequence folders (``mask_root/seq_01/*.png``) are also supported.
+    """
+    root = Path(root_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Mask root does not exist: {root}")
+
+    ext_set = {ext.lower() for ext in image_exts}
+    sequences: dict[str, list[str]] = {}
+
+    for entry in sorted(root.iterdir(), key=lambda p: _natural_sort_key(p.name)):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+
+        search_dir: Path | None = None
+        for candidate in MASK_SUBDIR_CANDIDATES:
             sub = entry / candidate
             if sub.is_dir():
                 search_dir = sub
                 break
 
-        frames = [
-            str(p.relative_to(root))
-            for p in search_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() in ext_set and not p.name.startswith(".")
-        ]
-        frames.sort(key=lambda rel: _natural_sort_key(Path(rel).name))
-        if frames:
-            sequences[entry.name] = frames
+        if search_dir is None:
+            if require_explicit_subdir:
+                continue
+            search_dir = entry
+
+        files = _collect_files(
+            search_dir,
+            root=root,
+            ext_set=ext_set,
+            exclude_dirs=set(IMAGE_SUBDIR_CANDIDATES) if search_dir == entry else None,
+        )
+        if files:
+            sequences[entry.name] = files
 
     return sequences
+
+
+def align_sequence_masks(
+    frame_sequences: Mapping[str, Sequence[str]],
+    mask_sequences: Mapping[str, Sequence[str]],
+) -> dict[str, list[str]]:
+    """Align per-sequence mask paths 1-to-1 with frame paths by filename stem.
+
+    Allows images and masks to use different extensions (e.g. ``.jpg``/``.bmp`` vs ``.png``)
+    while verifying every frame has a matching mask.
+    """
+    aligned: dict[str, list[str]] = {}
+    for seq_name, frames in frame_sequences.items():
+        if seq_name not in mask_sequences:
+            raise KeyError(f"Mask sequence '{seq_name}' missing for frames sequence '{seq_name}'")
+        masks = list(mask_sequences[seq_name])
+        stem_to_mask: dict[str, str] = {}
+        for m in masks:
+            stem = Path(m).stem
+            if stem in stem_to_mask:
+                raise ValueError(f"Duplicate mask filename stem '{stem}' in sequence '{seq_name}'")
+            stem_to_mask[stem] = m
+
+        matched_masks: list[str] = []
+        for f in frames:
+            stem = Path(f).stem
+            if stem not in stem_to_mask:
+                raise KeyError(
+                    f"No mask matching frame '{f}' (stem '{stem}') in sequence '{seq_name}'"
+                )
+            matched_masks.append(stem_to_mask[stem])
+        aligned[seq_name] = matched_masks
+    return aligned
 
 
 def _validate_disjoint_splits(
@@ -84,14 +191,7 @@ def create_mist_split(
     val_ratio: float = 0.15,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Split official MIST training sequences into train/val while keeping test fixed.
-
-    Args:
-        train_seq_names: Official MIST training sequence IDs (78 sequences).
-        test_seq_names: Official MIST testing sequence IDs (42 sequences).
-        val_ratio: Fraction of training sequences reserved for validation.
-        seed: Random seed for reproducible shuffling.
-    """
+    """Split official MIST training sequences into train/val while keeping test fixed."""
     if not 0.0 < val_ratio < 1.0:
         raise ValueError(f"val_ratio must be in (0, 1), got {val_ratio}")
 
@@ -151,12 +251,7 @@ def create_sequence_split(
     seed: int = 42,
     scene_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Create a leak-free sequence-wise train/val/test split (e.g., for IRDST-real).
-
-    If ``scene_map`` is provided (mapping sequence ID -> scene ID), sequences are
-    stratified per scene so scene distributions remain balanced without splitting
-    any sequence across partitions.
-    """
+    """Create a leak-free sequence-wise train/val/test split (e.g., for IRDST-real)."""
     total_ratio = train_ratio + val_ratio + test_ratio
     if abs(total_ratio - 1.0) > 1e-6:
         raise ValueError(f"Split ratios must sum to 1.0, got {total_ratio}")
@@ -184,8 +279,6 @@ def create_sequence_split(
                 raise KeyError(f"Sequence '{seq}' missing from scene_map")
             by_scene[scene_map[seq]].append(seq)
 
-        # Split within each scene when large enough; pool tiny scenes so val/test stay proportional.
-        # Use cumulative target quotas across scenes so rounding ties alternate and global ratios hold.
         small_pool: list[str] = []
         cum_total = 0
         cum_counts = [0, 0, 0]
@@ -267,6 +360,30 @@ def build_two_frame_pairs(sequence_frames: Sequence[str]) -> list[tuple[str, str
     return pairs
 
 
+def get_sequence_frames_and_masks(
+    manifest: Mapping[str, Any],
+    seq_name: str,
+) -> tuple[list[str], list[str]]:
+    """Return aligned ``(frames, masks)`` relative paths for one sequence.
+
+    If ``manifest`` includes a ``"masks"`` mapping, returns those exact mask paths.
+    Otherwise falls back to using the same relative paths as ``frames`` (backwards
+    compatibility with frames-only manifests where ``mask_root / rel_path`` mirrors
+    ``image_root / rel_path``).
+    """
+    frames = list(manifest["frames"][seq_name])
+    masks_map = manifest.get("masks")
+    if masks_map is not None and seq_name in masks_map:
+        masks = list(masks_map[seq_name])
+        if len(masks) != len(frames):
+            raise ValueError(
+                f"Frame/mask count mismatch for sequence '{seq_name}': "
+                f"{len(frames)} frames vs {len(masks)} masks"
+            )
+        return frames, masks
+    return frames, list(frames)
+
+
 def save_split_manifest(manifest: Mapping[str, Any], output_path: str | Path) -> Path:
     """Write a split manifest to formatted JSON."""
     out = Path(output_path)
@@ -287,18 +404,45 @@ def load_split_manifest(path: str | Path) -> dict[str, Any]:
         splits.get("val", []),
         splits.get("test", []),
     )
+    frames_map = manifest.get("frames")
+    masks_map = manifest.get("masks")
+    if frames_map is not None and masks_map is not None:
+        for seq_name, frames in frames_map.items():
+            if seq_name in masks_map and len(masks_map[seq_name]) != len(frames):
+                raise ValueError(
+                    f"Manifest frame/mask count mismatch in sequence '{seq_name}': "
+                    f"{len(frames)} vs {len(masks_map[seq_name])}"
+                )
     return manifest
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate deterministic sequence splits.")
     parser.add_argument("--dataset", choices=("mist", "irdst"), required=True)
-    parser.add_argument("--root", type=Path, required=True, help="Dataset root directory.")
+    parser.add_argument("--root", type=Path, required=True, help="Dataset image root directory.")
     parser.add_argument(
         "--test-root",
         type=Path,
         default=None,
-        help="Optional separate test directory (used when MIST train/test are split on disk).",
+        help="Optional separate test image directory (used when MIST train/test are split on disk).",
+    )
+    parser.add_argument(
+        "--mask-root",
+        type=Path,
+        default=None,
+        help="Optional separate mask root directory (otherwise auto-detects masks/ subfolders under --root).",
+    )
+    parser.add_argument(
+        "--test-mask-root",
+        type=Path,
+        default=None,
+        help="Optional separate test mask root directory for MIST.",
+    )
+    parser.add_argument(
+        "--scene-map",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping sequence_id -> scene_id for scene-stratified splitting.",
     )
     parser.add_argument("--output", type=Path, required=True, help="Output JSON manifest path.")
     parser.add_argument("--seed", type=int, default=42)
@@ -322,19 +466,49 @@ def main() -> None:
             seed=args.seed,
         )
         manifest["frames"] = {**train_seqs, **test_seqs}
+
+        train_masks = (
+            discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
+            if args.mask_root is not None
+            else discover_mask_sequences(args.root, require_explicit_subdir=True)
+        )
+        test_masks = (
+            discover_mask_sequences(args.test_mask_root, require_explicit_subdir=False)
+            if args.test_mask_root is not None
+            else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
+        )
+        if train_masks and test_masks:
+            manifest["masks"] = {
+                **align_sequence_masks(train_seqs, train_masks),
+                **align_sequence_masks(test_seqs, test_masks),
+            }
     else:
         seqs = discover_sequences(args.root)
+        scene_map = None
+        if args.scene_map is not None:
+            with args.scene_map.open("r", encoding="utf-8") as f:
+                scene_map = json.load(f)
         manifest = create_sequence_split(
             list(seqs.keys()),
             train_ratio=args.train_ratio,
             val_ratio=args.val_ratio,
             test_ratio=args.test_ratio,
             seed=args.seed,
+            scene_map=scene_map,
         )
         manifest["frames"] = seqs
 
+        mask_seqs = (
+            discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
+            if args.mask_root is not None
+            else discover_mask_sequences(args.root, require_explicit_subdir=True)
+        )
+        if mask_seqs:
+            manifest["masks"] = align_sequence_masks(seqs, mask_seqs)
+
     out_path = save_split_manifest(manifest, args.output)
-    print(f"Saved split manifest to {out_path} with counts={manifest['counts']}")
+    has_masks = "masks" in manifest
+    print(f"Saved split manifest to {out_path} with counts={manifest['counts']} (masks={has_masks})")
 
 
 if __name__ == "__main__":
