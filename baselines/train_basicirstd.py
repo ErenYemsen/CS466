@@ -72,11 +72,14 @@ def run_mask_training_loop(
         epochs_no_improve = int(ckpt.get("epochs_no_improve", 0))
         history = list(ckpt.get("history", []))
         print(f"Resumed '{run_config.get('run_name')}' from epoch {start_epoch} (best_score={best_score:.4f})")
-    elif pretrained is not None and pretrained.exists():
-        raw = torch.load(str(pretrained), map_location=device, weights_only=False)
-        state = raw.get("model", raw.get("state_dict", raw)) if isinstance(raw, dict) else raw
-        model.load_state_dict(state, strict=False)
-        print(f"Loaded pretrained baseline weights from {pretrained}")
+    elif pretrained is not None:
+        if pretrained.exists():
+            raw = torch.load(str(pretrained), map_location=device, weights_only=False)
+            state = raw.get("model", raw.get("state_dict", raw)) if isinstance(raw, dict) else raw
+            model.load_state_dict(state, strict=False)
+            print(f"Loaded pretrained baseline weights from {pretrained}")
+        else:
+            print(f"WARNING: --pretrained path not found: {pretrained} (training from scratch)")
 
     stopped_early = False
     for epoch in range(start_epoch, epochs):

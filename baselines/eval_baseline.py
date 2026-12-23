@@ -229,8 +229,8 @@ def evaluate_baseline_model(
     if run_benchmark:
         params_info = count_parameters(model)
         dummy = torch.zeros(dummy_input_shape, device=device)
-        flops_info = measure_flops(model, dummy)
         fps_info = measure_fps(model, dummy, warmup=bench_warmup, iters=bench_iters)
+        flops_info = measure_flops(model, dummy)
         bench_summary = {
             "params_m": params_info["total_params_m"],
             "flops_g": flops_info.get("flops_g"),
