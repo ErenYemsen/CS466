@@ -151,6 +151,48 @@ class TestSplits(unittest.TestCase):
             f_fb, m_fb = get_sequence_frames_and_masks(frames_only, "seq_1")
             self.assertEqual(f_fb, m_fb)
 
+    def test_mist_cli_prefixes_train_and_test_paths_under_common_root(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mist_root = Path(tmpdir) / "MIST"
+            for part, seqs in (("train", ("seq_1", "seq_2", "seq_3")), ("test", ("seq_4",))):
+                for seq in seqs:
+                    (mist_root / part / seq / "images").mkdir(parents=True)
+                    (mist_root / part / seq / "masks").mkdir(parents=True)
+                    (mist_root / part / seq / "images" / "0001.png").write_bytes(b"")
+                    (mist_root / part / seq / "masks" / "0001.png").write_bytes(b"")
+
+            out_json = Path(tmpdir) / "mist_split.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "data.splits",
+                    "--dataset",
+                    "mist",
+                    "--root",
+                    str(mist_root / "train"),
+                    "--test-root",
+                    str(mist_root / "test"),
+                    "--output",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            loaded = load_split_manifest(out_json)
+            self.assertEqual(loaded["frames"]["seq_1"], ["train/seq_1/images/0001.png"])
+            self.assertEqual(loaded["masks"]["seq_1"], ["train/seq_1/masks/0001.png"])
+            self.assertEqual(loaded["frames"]["seq_4"], ["test/seq_4/images/0001.png"])
+            self.assertEqual(loaded["masks"]["seq_4"], ["test/seq_4/masks/0001.png"])
+            # Single --image-root / --mask-root resolves both train and test paths
+            self.assertTrue((mist_root / loaded["frames"]["seq_1"][0]).exists())
+            self.assertTrue((mist_root / loaded["frames"]["seq_4"][0]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
