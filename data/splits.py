@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -452,6 +453,17 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _prefix_relative_paths(
+    seqs: Mapping[str, Sequence[str]],
+    sub_root: Path,
+    base_root: Path,
+) -> dict[str, list[str]]:
+    rel_prefix = sub_root.resolve().relative_to(base_root.resolve()).as_posix()
+    if rel_prefix in ("", "."):
+        return {k: list(v) for k, v in seqs.items()}
+    return {k: [f"{rel_prefix}/{p}" for p in v] for k, v in seqs.items()}
+
+
 def main() -> None:
     args = _parse_args()
     if args.dataset == "mist":
@@ -465,8 +477,14 @@ def main() -> None:
             val_ratio=args.val_ratio,
             seed=args.seed,
         )
-        manifest["frames"] = {**train_seqs, **test_seqs}
+        img_base = Path(os.path.commonpath([args.root.resolve(), args.test_root.resolve()]))
+        manifest["frames"] = {
+            **_prefix_relative_paths(train_seqs, args.root, img_base),
+            **_prefix_relative_paths(test_seqs, args.test_root, img_base),
+        }
 
+        train_mask_root = args.mask_root if args.mask_root is not None else args.root
+        test_mask_root = args.test_mask_root if args.test_mask_root is not None else args.test_root
         train_masks = (
             discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
             if args.mask_root is not None
@@ -478,9 +496,12 @@ def main() -> None:
             else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
         )
         if train_masks and test_masks:
+            mask_base = Path(os.path.commonpath([train_mask_root.resolve(), test_mask_root.resolve()]))
+            aligned_train = align_sequence_masks(train_seqs, train_masks)
+            aligned_test = align_sequence_masks(test_seqs, test_masks)
             manifest["masks"] = {
-                **align_sequence_masks(train_seqs, train_masks),
-                **align_sequence_masks(test_seqs, test_masks),
+                **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
+                **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
             }
     else:
         seqs = discover_sequences(args.root)
