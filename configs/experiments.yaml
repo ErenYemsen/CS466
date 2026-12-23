@@ -26,6 +26,7 @@ datasets:
 
 preprocessing:
   channels: 3
+  img_size: [512, 512]
   repeat_gray_to_rgb: true
   first_frame_pair_mode: duplicate  # t=0 pairs (f_0, f_0); t>0 pairs (f_{t-1}, f_t)
   target_frame: current             # offline detection on frame t instead of t+1 forecasting
@@ -33,7 +34,18 @@ preprocessing:
   min_target_area: 1
   box_pad_px: 0
 
+training:
+  epochs: 50
+  early_stopping_patience: 10
+  use_amp: true
+  resume: true
+  batch_size: 8
+  num_workers: 2
+
 evaluation:
+  default_score_threshold: 0.1
+  default_mask_threshold: 0.1
+  threshold_sweep: [0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 0.7]
   criteria:
     center_dist_thresh_px: 3.0
     low_iou_thresh: 0.1

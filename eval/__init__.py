@@ -1,18 +1,38 @@
 """Evaluation, NWD loss/similarity, SCR error analysis, and efficiency benchmarking."""
 
 from eval.nwd import compute_iou_matrix_np, compute_nwd_matrix_np
-from eval.metrics import BoxDetectionEvaluator, evaluate_all_criteria, match_frame_boxes
+from eval.metrics import (
+    BoxDetectionEvaluator,
+    DEFAULT_THRESHOLD_SWEEP,
+    evaluate_all_criteria,
+    match_frame_boxes,
+    sweep_score_thresholds,
+)
+from eval.reporting import (
+    DEFAULT_LOG_COLUMNS,
+    build_log_row_from_result,
+    generate_comparison_report,
+    save_run_result_json,
+    upsert_experiment_log,
+)
 from eval.scr_analysis import analyze_errors_by_scr, compute_target_scr, plot_scr_comparison
 
 __all__ = [
     "BoxDetectionEvaluator",
+    "DEFAULT_LOG_COLUMNS",
+    "DEFAULT_THRESHOLD_SWEEP",
     "analyze_errors_by_scr",
+    "build_log_row_from_result",
     "compute_iou_matrix_np",
     "compute_nwd_matrix_np",
     "compute_target_scr",
     "evaluate_all_criteria",
+    "generate_comparison_report",
     "match_frame_boxes",
     "plot_scr_comparison",
+    "save_run_result_json",
+    "sweep_score_thresholds",
+    "upsert_experiment_log",
 ]
 
 try:
