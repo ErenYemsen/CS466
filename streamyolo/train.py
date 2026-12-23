@@ -161,12 +161,15 @@ def train_streamyolo(
         epochs_no_improve = int(ckpt.get("epochs_no_improve", 0))
         history = list(ckpt.get("history", []))
         print(f"Resumed '{run_name}' from epoch {start_epoch} (best_score={best_score:.4f})")
-    elif pretrained is not None and pretrained.exists():
-        report = load_pretrained_weights(model, pretrained, map_location=device)
-        print(
-            f"Loaded pretrained weights from {pretrained}: "
-            f"{report['loaded']} tensors loaded, {len(report['skipped_shape'])} shape-skipped"
-        )
+    elif pretrained is not None:
+        if pretrained.exists():
+            report = load_pretrained_weights(model, pretrained, map_location=device)
+            print(
+                f"Loaded pretrained weights from {pretrained}: "
+                f"{report['loaded']} tensors loaded, {len(report['skipped_shape'])} shape-skipped"
+            )
+        else:
+            print(f"WARNING: --pretrained path not found: {pretrained} (training from scratch)")
 
     stopped_early = False
     for epoch in range(start_epoch, epochs):

@@ -170,8 +170,8 @@ def evaluate_streamyolo_model(
     if run_benchmark:
         params_info = count_parameters(model)
         dummy_6ch = torch.zeros((1, 6, img_size[0], img_size[1]), device=device)
-        flops_info = measure_flops(model, dummy_6ch)
         fps_info = measure_fps(model, dummy_6ch, warmup=bench_warmup, iters=bench_iters)
+        flops_info = measure_flops(model, dummy_6ch)
         bench_summary = {
             "params_m": params_info["total_params_m"],
             "flops_g": flops_info.get("flops_g"),
