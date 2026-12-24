@@ -98,7 +98,7 @@ def run_mask_training_loop(
 
             with torch.amp.autocast(device_type=device.type, enabled=amp_enabled):
                 probs = model(inputs)
-                loss = criterion(probs, masks)
+            loss = criterion(probs, masks)
 
             if not torch.isfinite(loss):
                 continue

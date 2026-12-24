@@ -102,18 +102,19 @@ class SoftIoUBCELoss(nn.Module):
         self.eps = float(eps)
 
     def forward(self, pred_probs: torch.Tensor, target_mask: torch.Tensor) -> torch.Tensor:
-        if pred_probs.shape[-2:] != target_mask.shape[-2:]:
-            pred_probs = F.interpolate(
-                pred_probs, size=target_mask.shape[-2:], mode="bilinear", align_corners=False
-            )
-        p = pred_probs.float().clamp(self.eps, 1.0 - self.eps)
-        t = target_mask.float()
+        with torch.amp.autocast(device_type=pred_probs.device.type, enabled=False):
+            if pred_probs.shape[-2:] != target_mask.shape[-2:]:
+                pred_probs = F.interpolate(
+                    pred_probs.float(), size=target_mask.shape[-2:], mode="bilinear", align_corners=False
+                )
+            p = pred_probs.float().clamp(self.eps, 1.0 - self.eps)
+            t = target_mask.float()
 
-        inter = (p * t).sum(dim=(1, 2, 3))
-        union = p.sum(dim=(1, 2, 3)) + t.sum(dim=(1, 2, 3)) - inter
-        soft_iou_loss = (1.0 - (inter + self.eps) / (union + self.eps)).mean()
-        bce_loss = F.binary_cross_entropy(p, t)
-        return (1.0 - self.bce_weight) * soft_iou_loss + self.bce_weight * bce_loss
+            inter = (p * t).sum(dim=(1, 2, 3))
+            union = p.sum(dim=(1, 2, 3)) + t.sum(dim=(1, 2, 3)) - inter
+            soft_iou_loss = (1.0 - (inter + self.eps) / (union + self.eps)).mean()
+            bce_loss = F.binary_cross_entropy(p, t)
+            return (1.0 - self.bce_weight) * soft_iou_loss + self.bce_weight * bce_loss
 
 
 class MockMaskModel(nn.Module):
