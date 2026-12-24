@@ -16,7 +16,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 DEFAULT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
-IMAGE_SUBDIR_CANDIDATES = ("images", "img", "imgs", "frames")
+IMAGE_SUBDIR_CANDIDATES = ("images", "image", "img", "imgs", "frames")
 MASK_SUBDIR_CANDIDATES = ("masks", "mask", "gt", "gts", "labels", "annotations")
 
 
@@ -440,6 +440,24 @@ def _parse_args() -> argparse.Namespace:
         help="Optional separate test mask root directory for MIST.",
     )
     parser.add_argument(
+        "--train-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST training sequence IDs (defaults to <root>/train.txt).",
+    )
+    parser.add_argument(
+        "--test-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST test sequence IDs (defaults to <root>/val_all.txt or test.txt).",
+    )
+    parser.add_argument(
+        "--hard-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST-Hard sequence IDs (defaults to <root>/val_hard.txt if present).",
+    )
+    parser.add_argument(
         "--scene-map",
         type=Path,
         default=None,
@@ -464,45 +482,119 @@ def _prefix_relative_paths(
     return {k: [f"{rel_prefix}/{p}" for p in v] for k, v in seqs.items()}
 
 
+def _read_sequence_list(path: Path) -> list[str]:
+    """Read non-empty sequence IDs from a newline-delimited text file."""
+    seen: set[str] = set()
+    items: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        seq = raw.strip()
+        if seq and seq not in seen:
+            seen.add(seq)
+            items.append(seq)
+    return items
+
+
+def _find_first_subdir(root: Path, candidates: Sequence[str]) -> Path | None:
+    for name in candidates:
+        sub = root / name
+        if sub.is_dir():
+            return sub
+    return None
+
+
 def main() -> None:
     args = _parse_args()
     if args.dataset == "mist":
         if args.test_root is None:
-            raise SystemExit("For --dataset mist, provide --root (train) and --test-root (test).")
-        train_seqs = discover_sequences(args.root)
-        test_seqs = discover_sequences(args.test_root)
-        manifest = create_mist_split(
-            list(train_seqs.keys()),
-            list(test_seqs.keys()),
-            val_ratio=args.val_ratio,
-            seed=args.seed,
-        )
-        img_base = Path(os.path.commonpath([args.root.resolve(), args.test_root.resolve()]))
-        manifest["frames"] = {
-            **_prefix_relative_paths(train_seqs, args.root, img_base),
-            **_prefix_relative_paths(test_seqs, args.test_root, img_base),
-        }
+            train_list_path = args.train_list or (args.root / "train.txt")
+            if args.test_list is not None:
+                test_list_path = args.test_list
+            elif (args.root / "val_all.txt").is_file():
+                test_list_path = args.root / "val_all.txt"
+            else:
+                test_list_path = args.root / "test.txt"
 
-        train_mask_root = args.mask_root if args.mask_root is not None else args.root
-        test_mask_root = args.test_mask_root if args.test_mask_root is not None else args.test_root
-        train_masks = (
-            discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
-            if args.mask_root is not None
-            else discover_mask_sequences(args.root, require_explicit_subdir=True)
-        )
-        test_masks = (
-            discover_mask_sequences(args.test_mask_root, require_explicit_subdir=False)
-            if args.test_mask_root is not None
-            else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
-        )
-        if train_masks and test_masks:
-            mask_base = Path(os.path.commonpath([train_mask_root.resolve(), test_mask_root.resolve()]))
-            aligned_train = align_sequence_masks(train_seqs, train_masks)
-            aligned_test = align_sequence_masks(test_seqs, test_masks)
-            manifest["masks"] = {
-                **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
-                **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
+            if not train_list_path.is_file() or not test_list_path.is_file():
+                raise SystemExit(
+                    "For --dataset mist, either provide --root <MIST> containing train.txt & val_all.txt "
+                    "(or --train-list/--test-list), or provide both --root (train) and --test-root (test)."
+                )
+
+            img_dir = _find_first_subdir(args.root, IMAGE_SUBDIR_CANDIDATES) or args.root
+            all_seqs = discover_sequences(img_dir)
+            train_ids = _read_sequence_list(train_list_path)
+            test_ids = _read_sequence_list(test_list_path)
+
+            missing = [s for s in (*train_ids, *test_ids) if s not in all_seqs]
+            if missing:
+                raise SystemExit(
+                    f"MIST sequence IDs listed in txt files were not found under {img_dir}: {missing[:10]}"
+                )
+
+            manifest = create_mist_split(
+                train_ids,
+                test_ids,
+                val_ratio=args.val_ratio,
+                seed=args.seed,
+            )
+
+            hard_list_path = args.hard_list or (args.root / "val_hard.txt")
+            if hard_list_path.is_file():
+                hard_ids = _read_sequence_list(hard_list_path)
+                manifest["splits"]["test_hard"] = hard_ids
+                manifest["counts"]["test_hard"] = len(hard_ids)
+
+            used_seqs = {s: all_seqs[s] for s in (*train_ids, *test_ids)}
+            manifest["frames"] = _prefix_relative_paths(used_seqs, img_dir, args.root)
+
+            mask_dir = (
+                args.mask_root
+                if args.mask_root is not None
+                else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
+            )
+            if mask_dir is not None:
+                all_masks = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
+                if all_masks:
+                    aligned_masks = align_sequence_masks(used_seqs, all_masks)
+                    try:
+                        manifest["masks"] = _prefix_relative_paths(aligned_masks, mask_dir, args.root)
+                    except ValueError:
+                        manifest["masks"] = aligned_masks
+        else:
+            train_seqs = discover_sequences(args.root)
+            test_seqs = discover_sequences(args.test_root)
+            manifest = create_mist_split(
+                list(train_seqs.keys()),
+                list(test_seqs.keys()),
+                val_ratio=args.val_ratio,
+                seed=args.seed,
+            )
+            img_base = Path(os.path.commonpath([args.root.resolve(), args.test_root.resolve()]))
+            manifest["frames"] = {
+                **_prefix_relative_paths(train_seqs, args.root, img_base),
+                **_prefix_relative_paths(test_seqs, args.test_root, img_base),
             }
+
+            train_mask_root = args.mask_root if args.mask_root is not None else args.root
+            test_mask_root = args.test_mask_root if args.test_mask_root is not None else args.test_root
+            train_masks = (
+                discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
+                if args.mask_root is not None
+                else discover_mask_sequences(args.root, require_explicit_subdir=True)
+            )
+            test_masks = (
+                discover_mask_sequences(args.test_mask_root, require_explicit_subdir=False)
+                if args.test_mask_root is not None
+                else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
+            )
+            if train_masks and test_masks:
+                mask_base = Path(os.path.commonpath([train_mask_root.resolve(), test_mask_root.resolve()]))
+                aligned_train = align_sequence_masks(train_seqs, train_masks)
+                aligned_test = align_sequence_masks(test_seqs, test_masks)
+                manifest["masks"] = {
+                    **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
+                    **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
+                }
     else:
         seqs = discover_sequences(args.root)
         scene_map = None

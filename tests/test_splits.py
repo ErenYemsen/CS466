@@ -193,6 +193,50 @@ class TestSplits(unittest.TestCase):
             self.assertTrue((mist_root / loaded["frames"]["seq_1"][0]).exists())
             self.assertTrue((mist_root / loaded["frames"]["seq_4"][0]).exists())
 
+    def test_mist_cli_official_flat_layout_with_txt_lists(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mist_root = Path(tmpdir) / "MIST"
+            for seq in ("1", "2", "5", "6", "8", "10", "11"):
+                (mist_root / "image" / seq).mkdir(parents=True)
+                (mist_root / "mask" / seq).mkdir(parents=True)
+                (mist_root / "image" / seq / "0001.png").write_bytes(b"")
+                (mist_root / "mask" / seq / "0001.png").write_bytes(b"")
+
+            # Omit trailing newline to mirror official MIST txt files
+            (mist_root / "train.txt").write_text("1\n2\n5\n6\n8", encoding="utf-8")
+            (mist_root / "val_all.txt").write_text("10\n11", encoding="utf-8")
+            (mist_root / "val_hard.txt").write_text("11", encoding="utf-8")
+
+            out_json = Path(tmpdir) / "mist_split.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "data.splits",
+                    "--dataset",
+                    "mist",
+                    "--root",
+                    str(mist_root),
+                    "--output",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            loaded = load_split_manifest(out_json)
+            self.assertEqual(loaded["counts"]["train"] + loaded["counts"]["val"], 5)
+            self.assertEqual(loaded["counts"]["test"], 2)
+            self.assertEqual(loaded["splits"]["test_hard"], ["11"])
+            self.assertEqual(loaded["frames"]["1"], ["image/1/0001.png"])
+            self.assertEqual(loaded["masks"]["1"], ["mask/1/0001.png"])
+            self.assertTrue((mist_root / loaded["frames"]["1"][0]).exists())
+            self.assertTrue((mist_root / loaded["masks"]["1"][0]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
