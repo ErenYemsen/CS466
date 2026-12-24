@@ -69,6 +69,7 @@ def train_streamyolo(
     augment: bool = True,
     overfit_samples: int | None = None,
     cache_ram: bool = False,
+    save_every: int = 5,
     seed: int = 42,
     device_str: str | None = None,
 ) -> dict[str, Any]:
@@ -268,22 +269,36 @@ def train_streamyolo(
         else:
             epochs_no_improve += 1
 
-        ckpt_payload = {
-            "epoch": epoch,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "scaler": scaler.state_dict() if amp_enabled else None,
-            "best_score": best_score,
-            "epochs_no_improve": epochs_no_improve,
-            "config": run_config,
-            "history": history,
-        }
-        torch.save(ckpt_payload, str(last_ckpt_path))
+        should_stop = patience > 0 and epochs_no_improve >= patience
         if improved or not best_ckpt_path.exists():
-            torch.save(ckpt_payload, str(best_ckpt_path))
+            best_payload = {
+                "epoch": epoch,
+                "model": model.state_dict(),
+                "best_score": best_score,
+                "config": run_config,
+            }
+            torch.save(best_payload, str(best_ckpt_path))
 
-        if patience > 0 and epochs_no_improve >= patience:
+        should_save_last = (
+            (save_every > 0 and (epoch + 1) % save_every == 0)
+            or epoch == epochs - 1
+            or should_stop
+        )
+        if should_save_last:
+            ckpt_payload = {
+                "epoch": epoch,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict() if amp_enabled else None,
+                "best_score": best_score,
+                "epochs_no_improve": epochs_no_improve,
+                "config": run_config,
+                "history": history,
+            }
+            torch.save(ckpt_payload, str(last_ckpt_path))
+
+        if should_stop:
             stopped_early = True
             print(f"Early stopping triggered at epoch {epoch + 1} (patience={patience}).")
             break
@@ -331,6 +346,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--overfit-samples", type=int, default=None)
     parser.add_argument("--cache-ram", action="store_true", help="Preload uint8 images & GT boxes into RAM.")
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=5,
+        help="Save resume checkpoint last.pt every N epochs (best.pt always saves on improvement).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -381,6 +402,7 @@ def main() -> None:
         augment=not args.no_augment,
         overfit_samples=args.overfit_samples,
         cache_ram=args.cache_ram,
+        save_every=args.save_every,
         seed=args.seed,
     )
 
