@@ -6,10 +6,16 @@ import argparse
 import json
 from pathlib import Path
 import random
+import time
 from typing import Any
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+
+try:
+    from tqdm.auto import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None
 
 from baselines.adapters import SoftIoUBCELoss, load_basicirstd_model
 from baselines.dataset import (
@@ -88,10 +94,21 @@ def run_mask_training_loop(
 
     stopped_early = False
     for epoch in range(start_epoch, epochs):
+        t_train_start = time.perf_counter()
         model.train()
         running_loss = 0.0
         steps = 0
-        for batch in train_loader:
+        train_iter = (
+            tqdm(
+                train_loader,
+                desc=f"Epoch {epoch + 1}/{epochs} [train]",
+                dynamic_ncols=True,
+                leave=False,
+            )
+            if tqdm is not None
+            else train_loader
+        )
+        for batch in train_iter:
             inputs = batch["image"].to(device, non_blocking=True)
             masks = batch["mask"].to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -111,12 +128,20 @@ def run_mask_training_loop(
 
             running_loss += float(loss.item())
             steps += 1
+            if tqdm is not None:
+                train_iter.set_postfix(loss=f"{running_loss / steps:.4f}", refresh=False)
 
         scheduler.step()
+        train_sec = time.perf_counter() - t_train_start
         avg_loss = running_loss / max(1, steps)
 
+        t_val_start = time.perf_counter()
         val_records = collect_baseline_predictions(
-            model=model, loader=val_loader, device=device, mask_threshold=mask_threshold
+            model=model,
+            loader=val_loader,
+            device=device,
+            mask_threshold=mask_threshold,
+            progress_desc=f"Epoch {epoch + 1}/{epochs} [val]",
         )
         ev = BoxDetectionEvaluator(criterion="center_distance", threshold=3.0)
         for rec in val_records:
@@ -129,6 +154,7 @@ def run_mask_training_loop(
                 pred_scores=rec["pred_scores"],
             )
         val_metrics = ev.compute()
+        val_sec = time.perf_counter() - t_val_start
         val_score = float(val_metrics["f1"]) if val_metrics["f1"] > 0 else -avg_loss * 1e-4
 
         history.append({
@@ -138,11 +164,14 @@ def run_mask_training_loop(
             "val_Fa_per_frame": round(val_metrics["Fa_per_frame"], 4),
             "val_f1": round(val_metrics["f1"], 4),
             "lr": float(optimizer.param_groups[0]["lr"]),
+            "train_sec": round(train_sec, 1),
+            "val_sec": round(val_sec, 1),
         })
         print(
             f"Epoch {epoch + 1}/{epochs} | loss={avg_loss:.4f} | "
             f"val_Pd={val_metrics['Pd']:.4f} val_Fa={val_metrics['Fa_per_frame']:.4f} "
-            f"val_F1={val_metrics['f1']:.4f}"
+            f"val_F1={val_metrics['f1']:.4f} | train={train_sec:.1f}s val={val_sec:.1f}s",
+            flush=True,
         )
 
         improved = val_score > best_score
@@ -220,6 +249,7 @@ def train_basicirstd(
     resume: bool = True,
     augment: bool = True,
     overfit_samples: int | None = None,
+    frame_stride: int = 1,
     seed: int = 42,
     device_str: str | None = None,
 ) -> dict[str, Any]:
@@ -239,6 +269,8 @@ def train_basicirstd(
         img_size=(img_size, img_size),
         augment=(augment and overfit_samples is None),
         max_samples=overfit_samples,
+        frame_stride=frame_stride if overfit_samples is None else 1,
+        compute_gt_boxes=False,
         seed=seed,
     )
     val_ds = BaselineSingleFrameDataset(
@@ -249,7 +281,14 @@ def train_basicirstd(
         img_size=(img_size, img_size),
         augment=False,
         max_samples=overfit_samples,
+        frame_stride=1,
+        compute_gt_boxes=True,
         seed=seed,
+    )
+    print(
+        f"[{run_name or model_name}] train_samples={len(train_ds)} (frame_stride={train_ds.frame_stride}), "
+        f"val_samples={len(val_ds)}",
+        flush=True,
     )
     use_cuda = (device_str or ("cuda" if torch.cuda.is_available() else "cpu")).startswith("cuda")
     if use_cuda:
@@ -281,6 +320,7 @@ def train_basicirstd(
         "model": model_name,
         "model_class": model_class,
         "img_size": img_size,
+        "frame_stride": frame_stride,
         "seed": seed,
     }
     return run_mask_training_loop(
@@ -324,6 +364,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--overfit-samples", type=int, default=None)
+    parser.add_argument("--frame-stride", type=int, default=1, help="Subsample every N-th training frame per sequence.")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -352,6 +393,7 @@ def main() -> None:
         resume=not args.no_resume,
         augment=not args.no_augment,
         overfit_samples=args.overfit_samples,
+        frame_stride=args.frame_stride,
         seed=args.seed,
     )
 

@@ -90,23 +90,29 @@ class BaselineSingleFrameDataset(Dataset):
         img_size: tuple[int, int] | None = (512, 512),
         augment: bool = False,
         max_samples: int | None = None,
+        frame_stride: int = 1,
+        compute_gt_boxes: bool = True,
         seed: int = 42,
     ) -> None:
         manifest = load_split_manifest(manifest_path)
         if split not in manifest["splits"]:
             raise KeyError(f"Split '{split}' not found in {manifest_path}")
+        if frame_stride < 1:
+            raise ValueError(f"frame_stride must be >= 1, got {frame_stride}")
 
         self.image_root = Path(image_root)
         self.mask_root = Path(mask_root) if mask_root is not None else self.image_root
         self.img_size = (int(img_size[0]), int(img_size[1])) if img_size is not None else None
         self.augment = bool(augment)
+        self.frame_stride = int(frame_stride)
+        self.compute_gt_boxes = bool(compute_gt_boxes)
         self.rng = np.random.default_rng(seed)
 
         self.samples: list[tuple[str, str, str, int]] = []
         for seq in manifest["splits"][split]:
             frames, masks = get_sequence_frames_and_masks(manifest, seq)
-            for idx, (f_rel, m_rel) in enumerate(zip(frames, masks)):
-                self.samples.append((seq, f_rel, m_rel, idx))
+            for idx in range(0, len(frames), self.frame_stride):
+                self.samples.append((seq, frames[idx], masks[idx], idx))
 
         if max_samples is not None and max_samples > 0:
             self.samples = self.samples[: int(max_samples)]
@@ -123,13 +129,16 @@ class BaselineSingleFrameDataset(Dataset):
         mask_orig = _read_gray(mask_path)
         orig_h, orig_w = img_orig.shape[:2]
 
-        gt_boxes_orig = mask_to_boxes(
-            mask_orig.astype(np.float32) / 255.0,
-            threshold=0.5,
-            connectivity=8,
-            min_area=1,
-            return_format="xyxy",
-        )
+        if self.compute_gt_boxes:
+            gt_boxes_orig = mask_to_boxes(
+                mask_orig.astype(np.float32) / 255.0,
+                threshold=0.5,
+                connectivity=8,
+                min_area=1,
+                return_format="xyxy",
+            )
+        else:
+            gt_boxes_orig = np.zeros((0, 4), dtype=np.float32)
 
         img_proc, mask_proc = _resize_image_and_mask(img_orig, mask_orig, self.img_size)
         if self.augment:
@@ -168,6 +177,8 @@ class BaselineMultiFrameDataset(Dataset):
         img_size: tuple[int, int] | None = (512, 512),
         augment: bool = False,
         max_samples: int | None = None,
+        frame_stride: int = 1,
+        compute_gt_boxes: bool = True,
         seed: int = 42,
     ) -> None:
         manifest = load_split_manifest(manifest_path)
@@ -175,18 +186,22 @@ class BaselineMultiFrameDataset(Dataset):
             raise KeyError(f"Split '{split}' not found in {manifest_path}")
         if clip_len < 1:
             raise ValueError(f"clip_len must be >= 1, got {clip_len}")
+        if frame_stride < 1:
+            raise ValueError(f"frame_stride must be >= 1, got {frame_stride}")
 
         self.image_root = Path(image_root)
         self.mask_root = Path(mask_root) if mask_root is not None else self.image_root
         self.clip_len = int(clip_len)
         self.img_size = (int(img_size[0]), int(img_size[1])) if img_size is not None else None
         self.augment = bool(augment)
+        self.frame_stride = int(frame_stride)
+        self.compute_gt_boxes = bool(compute_gt_boxes)
         self.rng = np.random.default_rng(seed)
 
         self.samples: list[tuple[str, list[str], str, int]] = []
         for seq in manifest["splits"][split]:
             frames, masks = get_sequence_frames_and_masks(manifest, seq)
-            for t in range(len(frames)):
+            for t in range(0, len(frames), self.frame_stride):
                 clip_rels = [frames[max(0, t - (self.clip_len - 1 - k))] for k in range(self.clip_len)]
                 self.samples.append((seq, clip_rels, masks[t], t))
 
@@ -205,13 +220,16 @@ class BaselineMultiFrameDataset(Dataset):
         mask_orig = _read_gray(mask_path)
         orig_h, orig_w = clip_imgs[-1].shape[:2]
 
-        gt_boxes_orig = mask_to_boxes(
-            mask_orig.astype(np.float32) / 255.0,
-            threshold=0.5,
-            connectivity=8,
-            min_area=1,
-            return_format="xyxy",
-        )
+        if self.compute_gt_boxes:
+            gt_boxes_orig = mask_to_boxes(
+                mask_orig.astype(np.float32) / 255.0,
+                threshold=0.5,
+                connectivity=8,
+                min_area=1,
+                return_format="xyxy",
+            )
+        else:
+            gt_boxes_orig = np.zeros((0, 4), dtype=np.float32)
 
         resized_clip: list[np.ndarray] = []
         mask_proc = mask_orig

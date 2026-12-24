@@ -12,6 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None
+
 from baselines.adapters import load_basicirstd_model, load_mistnet_model
 from baselines.dataset import (
     BaselineMultiFrameDataset,
@@ -53,7 +58,9 @@ def sweep_mask_thresholds_online(
 
     for batch in loader:
         inputs = batch["image"].to(device, non_blocking=True)
-        probs = model(inputs).detach().cpu().numpy()  # (B, 1, H, W)
+        with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+            probs = model(inputs)
+        probs = probs.float().detach().cpu().numpy()  # (B, 1, H, W)
         for idx in range(probs.shape[0]):
             orig_h, orig_w = batch["orig_hw"][idx]
             prob_orig = _resize_prob_map_to_orig(probs[idx, 0], orig_h, orig_w)
@@ -96,14 +103,22 @@ def collect_baseline_predictions(
     mask_threshold: float = 0.1,
     connectivity: int = 8,
     min_area: int = 1,
+    progress_desc: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run mask inference and convert probability maps to boxes via ``mask_to_boxes``."""
     model.eval()
     frame_records: list[dict[str, Any]] = []
 
-    for batch in loader:
+    iterator = (
+        tqdm(loader, desc=progress_desc, dynamic_ncols=True, leave=False)
+        if (progress_desc is not None and tqdm is not None)
+        else loader
+    )
+    for batch in iterator:
         inputs = batch["image"].to(device, non_blocking=True)
-        probs = model(inputs).detach().cpu().numpy()
+        with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+            probs = model(inputs)
+        probs = probs.float().detach().cpu().numpy()
         for idx in range(probs.shape[0]):
             orig_h, orig_w = batch["orig_hw"][idx]
             prob_orig = _resize_prob_map_to_orig(probs[idx, 0], orig_h, orig_w)

@@ -100,6 +100,31 @@ class TestBaselinesPipeline(unittest.TestCase):
             self.assertEqual(tuple(mf["image"].shape), (3, 1, 64, 64))
             self.assertEqual(tuple(mf["mask"].shape), (1, 64, 64))
 
+            sf_strided = BaselineSingleFrameDataset(
+                manifest_path=manifest_path,
+                split="train",
+                image_root=img_root,
+                mask_root=mask_root,
+                img_size=(64, 64),
+                frame_stride=2,
+                compute_gt_boxes=False,
+            )
+            self.assertEqual(len(sf_strided), 2)
+            self.assertEqual(sf_strided[0]["gt_boxes_orig"].shape, (0, 4))
+
+            mf_strided = BaselineMultiFrameDataset(
+                manifest_path=manifest_path,
+                split="train",
+                image_root=img_root,
+                mask_root=mask_root,
+                clip_len=3,
+                img_size=(64, 64),
+                frame_stride=2,
+                compute_gt_boxes=False,
+            )
+            self.assertEqual(len(mf_strided), 2)
+            self.assertEqual(mf_strided[0]["gt_boxes_orig"].shape, (0, 4))
+
     def test_third_party_adapter_loading_and_loss(self) -> None:
         loss_fn = SoftIoUBCELoss(bce_weight=0.5)
         probs = torch.full((2, 1, 32, 32), 0.2, requires_grad=True)

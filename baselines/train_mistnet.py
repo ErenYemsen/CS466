@@ -42,6 +42,7 @@ def train_mistnet(
     resume: bool = True,
     augment: bool = True,
     overfit_samples: int | None = None,
+    frame_stride: int = 1,
     use_mock: bool = False,
     seed: int = 42,
     device_str: str | None = None,
@@ -66,6 +67,8 @@ def train_mistnet(
         img_size=(img_size, img_size),
         augment=(augment and overfit_samples is None),
         max_samples=overfit_samples,
+        frame_stride=frame_stride if overfit_samples is None else 1,
+        compute_gt_boxes=False,
         seed=seed,
     )
     val_ds = BaselineMultiFrameDataset(
@@ -77,7 +80,14 @@ def train_mistnet(
         img_size=(img_size, img_size),
         augment=False,
         max_samples=overfit_samples,
+        frame_stride=1,
+        compute_gt_boxes=True,
         seed=seed,
+    )
+    print(
+        f"[{run_name}] train_samples={len(train_ds)} (frame_stride={train_ds.frame_stride}), "
+        f"val_samples={len(val_ds)}",
+        flush=True,
     )
     use_cuda = (device_str or ("cuda" if torch.cuda.is_available() else "cpu")).startswith("cuda")
     if use_cuda:
@@ -112,6 +122,7 @@ def train_mistnet(
         "in_channels": in_channels,
         "clip_len": clip_len,
         "img_size": img_size,
+        "frame_stride": frame_stride,
         "seed": seed,
     }
     return run_mask_training_loop(
@@ -158,6 +169,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--overfit-samples", type=int, default=None)
+    parser.add_argument("--frame-stride", type=int, default=1, help="Subsample every N-th training frame per sequence.")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -190,6 +202,7 @@ def main() -> None:
         resume=not args.no_resume,
         augment=not args.no_augment,
         overfit_samples=args.overfit_samples,
+        frame_stride=args.frame_stride,
         use_mock=args.mock,
         seed=args.seed,
     )
