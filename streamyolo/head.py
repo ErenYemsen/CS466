@@ -242,9 +242,10 @@ class IRSTDStreamHead(nn.Module):
 
         num_fg = 0.0
         num_gts = 0.0
+        nlabel_list = nlabel.tolist()
 
         for batch_idx in range(outputs.shape[0]):
-            num_gt = int(nlabel[batch_idx].item())
+            num_gt = int(nlabel_list[batch_idx])
             num_gts += num_gt
             if num_gt == 0:
                 cls_target = outputs.new_zeros((0, self.num_classes))
@@ -437,26 +438,27 @@ class IRSTDStreamHead(nn.Module):
         num_gt: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         expanded_strides_img = expanded_strides[0]
-        x_centers = ((x_shifts[0] + 0.5) * expanded_strides_img).unsqueeze(0).repeat(num_gt, 1)
-        y_centers = ((y_shifts[0] + 0.5) * expanded_strides_img).unsqueeze(0).repeat(num_gt, 1)
+        x_centers = ((x_shifts[0] + 0.5) * expanded_strides_img).unsqueeze(0)
+        y_centers = ((y_shifts[0] + 0.5) * expanded_strides_img).unsqueeze(0)
 
-        gt_l = (gt_bboxes_per_image[:, 0] - 0.5 * gt_bboxes_per_image[:, 2]).unsqueeze(1).repeat(1, total_num_anchors)
-        gt_r = (gt_bboxes_per_image[:, 0] + 0.5 * gt_bboxes_per_image[:, 2]).unsqueeze(1).repeat(1, total_num_anchors)
-        gt_t = (gt_bboxes_per_image[:, 1] - 0.5 * gt_bboxes_per_image[:, 3]).unsqueeze(1).repeat(1, total_num_anchors)
-        gt_b = (gt_bboxes_per_image[:, 1] + 0.5 * gt_bboxes_per_image[:, 3]).unsqueeze(1).repeat(1, total_num_anchors)
+        half_w = 0.5 * gt_bboxes_per_image[:, 2:3]
+        half_h = 0.5 * gt_bboxes_per_image[:, 3:4]
+        gt_l = gt_bboxes_per_image[:, 0:1] - half_w
+        gt_r = gt_bboxes_per_image[:, 0:1] + half_w
+        gt_t = gt_bboxes_per_image[:, 1:2] - half_h
+        gt_b = gt_bboxes_per_image[:, 1:2] + half_h
 
-        bbox_deltas = torch.stack([x_centers - gt_l, y_centers - gt_t, gt_r - x_centers, gt_b - y_centers], dim=2)
-        is_in_boxes = bbox_deltas.min(dim=-1).values > 0.0
-        is_in_boxes_all = is_in_boxes.sum(dim=0) > 0
+        is_in_boxes = (x_centers > gt_l) & (y_centers > gt_t) & (gt_r > x_centers) & (gt_b > y_centers)
+        is_in_boxes_all = is_in_boxes.any(dim=0)
 
         center_radius = 2.5
-        c_l = gt_bboxes_per_image[:, 0:1] - center_radius * expanded_strides_img.unsqueeze(0)
-        c_r = gt_bboxes_per_image[:, 0:1] + center_radius * expanded_strides_img.unsqueeze(0)
-        c_t = gt_bboxes_per_image[:, 1:2] - center_radius * expanded_strides_img.unsqueeze(0)
-        c_b = gt_bboxes_per_image[:, 1:2] + center_radius * expanded_strides_img.unsqueeze(0)
-        center_deltas = torch.stack([x_centers - c_l, y_centers - c_t, c_r - x_centers, c_b - y_centers], dim=2)
-        is_in_centers = center_deltas.min(dim=-1).values > 0.0
-        is_in_centers_all = is_in_centers.sum(dim=0) > 0
+        rad = (center_radius * expanded_strides_img).unsqueeze(0)
+        c_l = gt_bboxes_per_image[:, 0:1] - rad
+        c_r = gt_bboxes_per_image[:, 0:1] + rad
+        c_t = gt_bboxes_per_image[:, 1:2] - rad
+        c_b = gt_bboxes_per_image[:, 1:2] + rad
+        is_in_centers = (x_centers > c_l) & (y_centers > c_t) & (c_r > x_centers) & (c_b > y_centers)
+        is_in_centers_all = is_in_centers.any(dim=0)
 
         is_in_boxes_anchor = is_in_boxes_all | is_in_centers_all
         in_box_sel = is_in_boxes[:, is_in_boxes_anchor]
@@ -464,11 +466,10 @@ class IRSTDStreamHead(nn.Module):
         is_in_boxes_and_center = in_box_sel & in_ctr_sel
 
         # For tiny 1-8 px targets whose box contains zero stride-8 grid centers,
-        # fall back to center-radius anchors when NWD-SimOTA is active.
+        # fall back to center-radius anchors when NWD-SimOTA is active (branchless, no CUDA sync).
         if self.use_nwd_in_simota:
-            empty_gt = is_in_boxes_and_center.sum(dim=1) == 0
-            if empty_gt.any():
-                is_in_boxes_and_center = torch.where(empty_gt.unsqueeze(1), in_ctr_sel, is_in_boxes_and_center)
+            empty_gt = ~is_in_boxes_and_center.any(dim=1, keepdim=True)
+            is_in_boxes_and_center = torch.where(empty_gt, in_ctr_sel, is_in_boxes_and_center)
 
         return is_in_boxes_anchor, is_in_boxes_and_center
 
@@ -480,13 +481,26 @@ class IRSTDStreamHead(nn.Module):
         num_gt: int,
         fg_mask: torch.Tensor,
     ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]:
-        matching_matrix = torch.zeros_like(cost)
         n_candidate_k = min(10, pair_wise_sim.size(1))
         topk_sims, _ = torch.topk(pair_wise_sim, n_candidate_k, dim=1)
-        dynamic_ks = torch.clamp(topk_sims.sum(dim=1).int(), min=1)
+        dynamic_ks = torch.clamp(topk_sims.sum(dim=1).int(), min=1, max=cost.size(1))
 
+        # Fast path for single-target IRSTD frames (eliminates conflict matrix & extra CUDA syncs)
+        if num_gt == 1:
+            k = int(dynamic_ks[0].item())
+            pos_idx = torch.topk(cost[0], k=k, largest=False).indices.sort().values
+            fg_indices = fg_mask.nonzero(as_tuple=False).squeeze(1)
+            fg_mask.zero_()
+            fg_mask[fg_indices[pos_idx]] = True
+            matched_gt_inds = torch.zeros(k, dtype=torch.long, device=cost.device)
+            gt_matched_classes = gt_classes.expand(k)
+            pred_sim_this_matching = pair_wise_sim[0, pos_idx]
+            return k, gt_matched_classes, pred_sim_this_matching, matched_gt_inds
+
+        matching_matrix = torch.zeros_like(cost)
+        dynamic_ks_list = dynamic_ks.tolist()
         for gt_idx in range(num_gt):
-            k = min(int(dynamic_ks[gt_idx].item()), cost.size(1))
+            k = int(dynamic_ks_list[gt_idx])
             _, pos_idx = torch.topk(cost[gt_idx], k=k, largest=False)
             matching_matrix[gt_idx, pos_idx] = 1.0
 

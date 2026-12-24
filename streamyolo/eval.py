@@ -31,11 +31,13 @@ def collect_streamyolo_predictions(
     model.eval()
     frame_records: list[dict[str, Any]] = []
 
+    use_amp = device.type == "cuda"
     for batch in loader:
         inputs = batch["inputs"].to(device, non_blocking=True)
-        raw_out = model(inputs, mode="off_pipe")
+        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+            raw_out = model(inputs, mode="off_pipe")
         decoded = postprocess_detections(
-            raw_out, num_classes=1, conf_thre=conf_thre, nms_thre=nms_thre
+            raw_out.float(), num_classes=1, conf_thre=conf_thre, nms_thre=nms_thre
         )
         for idx, (boxes_t, scores_t) in enumerate(decoded):
             orig_h, orig_w = batch["orig_hw"][idx]

@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import random
+import time
 from typing import Any
 import numpy as np
 import torch
@@ -190,6 +191,7 @@ def train_streamyolo(
 
     stopped_early = False
     for epoch in range(start_epoch, epochs):
+        t_epoch_start = time.perf_counter()
         model.train()
         running_loss = torch.zeros((), device=device, dtype=torch.float32)
         running_reg = torch.zeros((), device=device, dtype=torch.float32)
@@ -220,7 +222,9 @@ def train_streamyolo(
         scheduler.step()
         avg_loss = float(running_loss.item()) / max(1, steps)
         avg_reg = float(running_reg.item()) / max(1, steps)
+        t_train = time.perf_counter() - t_epoch_start
 
+        t_val_start = time.perf_counter()
         val_records = collect_streamyolo_predictions(
             model, val_loader, device=device, conf_thre=conf_thre
         )
@@ -235,6 +239,7 @@ def train_streamyolo(
                 pred_scores=rec["pred_scores"],
             )
         val_metrics = ev.compute()
+        t_val = time.perf_counter() - t_val_start
         # Use F1 as primary score; when early epochs have 0 detections, fall back to -avg_loss tie-breaker.
         val_score = float(val_metrics["f1"]) if val_metrics["f1"] > 0 else -avg_loss * 1e-4
 
@@ -246,12 +251,14 @@ def train_streamyolo(
             "val_Fa_per_frame": round(val_metrics["Fa_per_frame"], 4),
             "val_f1": round(val_metrics["f1"], 4),
             "lr": float(optimizer.param_groups[0]["lr"]),
+            "train_sec": round(t_train, 2),
+            "val_sec": round(t_val, 2),
         }
         history.append(epoch_row)
         print(
             f"Epoch {epoch + 1}/{epochs} | loss={avg_loss:.4f} | "
             f"val_Pd={val_metrics['Pd']:.4f} val_Fa={val_metrics['Fa_per_frame']:.4f} "
-            f"val_F1={val_metrics['f1']:.4f}"
+            f"val_F1={val_metrics['f1']:.4f} | train={t_train:.1f}s val={t_val:.1f}s"
         )
 
         improved = val_score > best_score

@@ -288,9 +288,16 @@ def nms_boxes_xyxy(
     scores: torch.Tensor,
     iou_threshold: float = 0.45,
 ) -> torch.Tensor:
-    """Pure-PyTorch greedy NMS returning kept indices (no torchvision C++ op dependency)."""
+    """Fast NMS using ``torchvision.ops.nms`` when available, with pure-PyTorch fallback."""
     if boxes.numel() == 0:
         return boxes.new_zeros((0,), dtype=torch.long)
+
+    try:
+        from torchvision.ops import nms as tv_nms
+
+        return tv_nms(boxes.float(), scores.float(), float(iou_threshold))
+    except Exception:
+        pass
 
     x1 = boxes[:, 0]
     y1 = boxes[:, 1]
