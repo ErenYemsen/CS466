@@ -12,7 +12,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from baselines.adapters import SoftIoUBCELoss, load_basicirstd_model
-from baselines.dataset import BaselineSingleFrameDataset, baseline_collate_fn
+from baselines.dataset import (
+    BaselineSingleFrameDataset,
+    baseline_collate_fn,
+    baseline_worker_init_fn,
+)
 from baselines.eval_baseline import collect_baseline_predictions
 from eval.metrics import BoxDetectionEvaluator
 
@@ -232,19 +236,30 @@ def train_basicirstd(
         max_samples=overfit_samples,
         seed=seed,
     )
+    use_cuda = (device_str or ("cuda" if torch.cuda.is_available() else "cpu")).startswith("cuda")
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
+    loader_kwargs: dict[str, Any] = {
+        "num_workers": num_workers,
+        "pin_memory": use_cuda,
+        "collate_fn": baseline_collate_fn,
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = 4
+        loader_kwargs["worker_init_fn"] = baseline_worker_init_fn
+
     train_loader = DataLoader(
         train_ds,
         batch_size=min(batch_size, max(1, len(train_ds))),
         shuffle=True,
-        num_workers=num_workers,
-        collate_fn=baseline_collate_fn,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=min(batch_size, max(1, len(val_ds))),
         shuffle=False,
-        num_workers=num_workers,
-        collate_fn=baseline_collate_fn,
+        **loader_kwargs,
     )
     run_config = {
         "run_name": run_name or model_name,

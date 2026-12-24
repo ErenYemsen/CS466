@@ -13,7 +13,11 @@ from torch.utils.data import DataLoader
 import yaml
 
 from eval.metrics import BoxDetectionEvaluator
-from streamyolo.dataset import StreamYOLOIRSTDDataset, streamyolo_collate_fn
+from streamyolo.dataset import (
+    StreamYOLOIRSTDDataset,
+    streamyolo_collate_fn,
+    streamyolo_worker_init_fn,
+)
 from streamyolo.eval import collect_streamyolo_predictions
 from streamyolo.model import build_streamyolo, load_pretrained_weights
 
@@ -63,6 +67,7 @@ def train_streamyolo(
     resume: bool = True,
     augment: bool = True,
     overfit_samples: int | None = None,
+    cache_ram: bool = False,
     seed: int = 42,
     device_str: str | None = None,
 ) -> dict[str, Any]:
@@ -70,6 +75,8 @@ def train_streamyolo(
     set_seed(seed)
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
     amp_enabled = bool(use_amp and device.type == "cuda")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     att_locs = list(attention_locations or [])
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +95,7 @@ def train_streamyolo(
         augment=(augment and overfit_samples is None),
         max_samples=overfit_samples,
         seed=seed,
+        cache_ram=cache_ram,
     )
     val_ds = StreamYOLOIRSTDDataset(
         manifest_path=manifest_path,
@@ -98,22 +106,31 @@ def train_streamyolo(
         augment=False,
         max_samples=overfit_samples,
         seed=seed,
+        cache_ram=cache_ram,
     )
+
+    loader_kwargs: dict[str, Any] = {
+        "num_workers": num_workers,
+        "pin_memory": (device.type == "cuda"),
+        "collate_fn": streamyolo_collate_fn,
+    }
+    if num_workers > 0:
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["prefetch_factor"] = 4
+        loader_kwargs["worker_init_fn"] = streamyolo_worker_init_fn
 
     train_loader = DataLoader(
         train_ds,
         batch_size=min(batch_size, max(1, len(train_ds))),
         shuffle=True,
-        num_workers=num_workers,
-        collate_fn=streamyolo_collate_fn,
         drop_last=False,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=min(batch_size, max(1, len(val_ds))),
         shuffle=False,
-        num_workers=num_workers,
-        collate_fn=streamyolo_collate_fn,
+        **loader_kwargs,
     )
 
     model = build_streamyolo(
@@ -174,8 +191,8 @@ def train_streamyolo(
     stopped_early = False
     for epoch in range(start_epoch, epochs):
         model.train()
-        running_loss = 0.0
-        running_reg = 0.0
+        running_loss = torch.zeros((), device=device, dtype=torch.float32)
+        running_reg = torch.zeros((), device=device, dtype=torch.float32)
         steps = 0
 
         for batch in train_loader:
@@ -187,7 +204,7 @@ def train_streamyolo(
                 loss_dict = model(inputs, targets=targets, mode="off_pipe")
                 loss = loss_dict["total_loss"]
 
-            if not torch.isfinite(loss):
+            if not amp_enabled and not torch.isfinite(loss):
                 continue
 
             scaler.scale(loss).backward()
@@ -196,13 +213,13 @@ def train_streamyolo(
             scaler.step(optimizer)
             scaler.update()
 
-            running_loss += float(loss.item())
-            running_reg += float(loss_dict["reg_loss"].item())
+            running_loss += torch.nan_to_num(loss.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
+            running_reg += torch.nan_to_num(loss_dict["reg_loss"].detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
             steps += 1
 
         scheduler.step()
-        avg_loss = running_loss / max(1, steps)
-        avg_reg = running_reg / max(1, steps)
+        avg_loss = float(running_loss.item()) / max(1, steps)
+        avg_reg = float(running_reg.item()) / max(1, steps)
 
         val_records = collect_streamyolo_predictions(
             model, val_loader, device=device, conf_thre=conf_thre
@@ -306,6 +323,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--overfit-samples", type=int, default=None)
+    parser.add_argument("--cache-ram", action="store_true", help="Preload uint8 images & GT boxes into RAM.")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -355,6 +373,7 @@ def main() -> None:
         resume=not args.no_resume,
         augment=not args.no_augment,
         overfit_samples=args.overfit_samples,
+        cache_ram=args.cache_ram,
         seed=args.seed,
     )
 

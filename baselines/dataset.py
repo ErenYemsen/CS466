@@ -12,10 +12,22 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, get_worker_info
 
 from data.mask_to_bbox import mask_to_boxes
 from data.splits import get_sequence_frames_and_masks, load_split_manifest
+
+
+def baseline_worker_init_fn(worker_id: int) -> None:
+    """Disable OpenCV internal threading per DataLoader worker and seed worker RNG."""
+    cv2.setNumThreads(0)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+    info = get_worker_info()
+    if info is not None and hasattr(info.dataset, "rng"):
+        info.dataset.rng = np.random.default_rng(info.seed)
 
 
 def _read_gray(path: Path) -> np.ndarray:

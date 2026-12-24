@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, get_worker_info
 
-from data.mask_to_bbox import gray_to_3ch, mask_to_boxes, xyxy_to_cxcywh
+from data.mask_to_bbox import mask_to_boxes, xyxy_to_cxcywh
 from data.splits import build_two_frame_pairs, get_sequence_frames_and_masks, load_split_manifest
+
+
+def streamyolo_worker_init_fn(worker_id: int) -> None:
+    """Disable OpenCV internal threading per DataLoader worker and seed worker RNG."""
+    cv2.setNumThreads(0)
+    try:
+        cv2.ocl.setUseOpenCL(False)
+    except Exception:
+        pass
+    info = get_worker_info()
+    if info is not None and hasattr(info.dataset, "rng"):
+        info.dataset.rng = np.random.default_rng(info.seed)
 
 
 def letterbox_image(
@@ -93,6 +106,8 @@ class StreamYOLOIRSTDDataset(Dataset):
         augment: bool = False,
         max_samples: int | None = None,
         seed: int = 42,
+        cache_boxes: bool = True,
+        cache_ram: bool = False,
     ) -> None:
         manifest = load_split_manifest(manifest_path)
         if split not in manifest["splits"]:
@@ -107,7 +122,11 @@ class StreamYOLOIRSTDDataset(Dataset):
         self.min_area = int(min_area)
         self.pad = int(pad)
         self.augment = bool(augment)
+        self.cache_boxes = bool(cache_boxes)
+        self.cache_ram = bool(cache_ram)
         self.rng = np.random.default_rng(seed)
+        self._img_cache: dict[str, np.ndarray] = {}
+        self._box_cache: dict[str, tuple[np.ndarray, int, int]] = {}
 
         # Store (seq_name, prev_img_rel, curr_img_rel, curr_mask_rel, frame_idx)
         self.samples: list[tuple[str, str, str, str, int]] = []
@@ -119,6 +138,42 @@ class StreamYOLOIRSTDDataset(Dataset):
 
         if max_samples is not None and max_samples > 0:
             self.samples = self.samples[: int(max_samples)]
+
+        if self.cache_ram and self.samples:
+            self._preload_ram()
+
+    def _preload_ram(self) -> None:
+        """Preload unique grayscale images (uint8) and GT boxes into shared RAM before worker fork."""
+        unique_imgs = sorted({rel for _, prev_rel, curr_rel, _, _ in self.samples for rel in (prev_rel, curr_rel)})
+        unique_masks = sorted({mask_rel for _, _, _, mask_rel, _ in self.samples})
+
+        def _load_img(rel: str) -> tuple[str, np.ndarray]:
+            return rel, self._read_gray(self.image_root / rel)
+
+        def _load_boxes(rel: str) -> tuple[str, tuple[np.ndarray, int, int]]:
+            mask_gray = self._read_gray(self.mask_root / rel)
+            orig_h, orig_w = mask_gray.shape[:2]
+            boxes = mask_to_boxes(
+                mask_gray.astype(np.float32) / 255.0,
+                threshold=self.mask_threshold,
+                connectivity=self.connectivity,
+                min_area=self.min_area,
+                pad=self.pad,
+                return_format="xyxy",
+            ).astype(np.float32)
+            return rel, (boxes, orig_h, orig_w)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for rel, img in pool.map(_load_img, unique_imgs):
+                self._img_cache[rel] = img
+            for rel, entry in pool.map(_load_boxes, unique_masks):
+                self._box_cache[rel] = entry
+
+        total_mb = sum(arr.nbytes for arr in self._img_cache.values()) / (1024.0 * 1024.0)
+        print(
+            f"[StreamYOLOIRSTDDataset] Preloaded {len(self._img_cache)} images "
+            f"({total_mb:.1f} MiB uint8) and {len(self._box_cache)} mask box maps into RAM."
+        )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -136,19 +191,30 @@ class StreamYOLOIRSTDDataset(Dataset):
         prev_path = self.image_root / prev_rel
         mask_path = self.mask_root / mask_rel
 
-        curr_gray = self._read_gray(curr_path)
-        prev_gray = self._read_gray(prev_path)
-        mask_gray = self._read_gray(mask_path)
+        curr_gray = self._img_cache.get(curr_rel)
+        if curr_gray is None:
+            curr_gray = self._read_gray(curr_path)
 
-        orig_h, orig_w = curr_gray.shape[:2]
-        gt_boxes_orig = mask_to_boxes(
-            mask_gray.astype(np.float32) / 255.0,
-            threshold=self.mask_threshold,
-            connectivity=self.connectivity,
-            min_area=self.min_area,
-            pad=self.pad,
-            return_format="xyxy",
-        )
+        prev_gray = self._img_cache.get(prev_rel)
+        if prev_gray is None:
+            prev_gray = self._read_gray(prev_path)
+
+        cached_box = self._box_cache.get(mask_rel) if self.cache_boxes else None
+        if cached_box is not None:
+            gt_boxes_orig, orig_h, orig_w = cached_box
+        else:
+            mask_gray = self._read_gray(mask_path)
+            orig_h, orig_w = curr_gray.shape[:2]
+            gt_boxes_orig = mask_to_boxes(
+                mask_gray.astype(np.float32) / 255.0,
+                threshold=self.mask_threshold,
+                connectivity=self.connectivity,
+                min_area=self.min_area,
+                pad=self.pad,
+                return_format="xyxy",
+            ).astype(np.float32)
+            if self.cache_boxes:
+                self._box_cache[mask_rel] = (gt_boxes_orig, orig_h, orig_w)
 
         curr_aug, prev_aug, boxes_aug = curr_gray, prev_gray, gt_boxes_orig
         if self.augment:
@@ -159,10 +225,10 @@ class StreamYOLOIRSTDDataset(Dataset):
         curr_lb, scale = letterbox_image(curr_aug, target_hw=self.img_size)
         prev_lb, _ = letterbox_image(prev_aug, target_hw=self.img_size)
 
-        curr_3ch = gray_to_3ch(curr_lb).astype(np.float32)
-        prev_3ch = gray_to_3ch(prev_lb).astype(np.float32)
         # Channel order: [curr_frame (0:3), prev_frame (3:6)] matching DFPPAFPN.off_forward
-        stacked = np.concatenate([curr_3ch, prev_3ch], axis=2).transpose(2, 0, 1)
+        stacked = np.empty((6, curr_lb.shape[0], curr_lb.shape[1]), dtype=np.float32)
+        stacked[0:3] = curr_lb
+        stacked[3:6] = prev_lb
 
         targets = np.zeros((self.max_labels, 5), dtype=np.float32)
         if len(boxes_aug):
@@ -173,12 +239,12 @@ class StreamYOLOIRSTDDataset(Dataset):
             targets[:n_keep, 1:5] = scaled_cxcywh[:n_keep]
 
         return {
-            "inputs": torch.from_numpy(np.ascontiguousarray(stacked)),
+            "inputs": torch.from_numpy(stacked),
             "targets": torch.from_numpy(targets),
             "image_id": f"{seq}/{Path(curr_rel).name}",
             "orig_hw": (orig_h, orig_w),
             "scale": scale,
-            "gt_boxes_orig": gt_boxes_orig.astype(np.float32),
+            "gt_boxes_orig": gt_boxes_orig,
             "curr_path": curr_path.as_posix(),
             "mask_path": mask_path.as_posix(),
             "frame_idx": frame_idx,
