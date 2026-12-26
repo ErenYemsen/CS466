@@ -58,50 +58,247 @@ def _shifted_window_indices_1d(
     return nbr_idx, rpb_idx
 
 
-def _extract_shifted_windows_2d(
-    x: torch.Tensor,
-    kh: int,
-    kw: int,
-    dh: int,
-    dw: int,
+def _replicate_pad_hw(x: torch.Tensor, pad_top: int, pad_bottom: int, pad_left: int, pad_right: int) -> torch.Tensor:
+    """Replicate-pad ``x`` of shape ``(B, heads, H_v, W_v, D)`` along ``(H_v, W_v)``."""
+    if pad_top > 0 or pad_bottom > 0:
+        parts = []
+        if pad_top > 0:
+            parts.append(x[:, :, :1, :, :].expand(-1, -1, pad_top, -1, -1))
+        parts.append(x)
+        if pad_bottom > 0:
+            parts.append(x[:, :, -1:, :, :].expand(-1, -1, pad_bottom, -1, -1))
+        x = torch.cat(parts, dim=2)
+    if pad_left > 0 or pad_right > 0:
+        parts = []
+        if pad_left > 0:
+            parts.append(x[:, :, :, :1, :].expand(-1, -1, -1, pad_left, -1))
+        parts.append(x)
+        if pad_right > 0:
+            parts.append(x[:, :, :, -1:, :].expand(-1, -1, -1, pad_right, -1))
+        x = torch.cat(parts, dim=3)
+    return x
+
+
+def _replicate_pad_hw_adjoint(
+    gy: torch.Tensor,
+    h_v: int,
+    w_v: int,
+    pad_top: int,
+    pad_bottom: int,
+    pad_left: int,
+    pad_right: int,
 ) -> torch.Tensor:
-    """Extract 2D shifted-border windows for ``x`` of shape ``(B, heads, H, W, D)``.
+    """Exact adjoint (backward) of ``_replicate_pad_hw`` for ``(B, heads, H, W, D)``."""
+    gx = gy[:, :, pad_top : pad_top + h_v, pad_left : pad_left + w_v, :].clone()
+    if pad_top > 0:
+        gx[:, :, 0:1, :, :] += gy[:, :, :pad_top, pad_left : pad_left + w_v, :].sum(dim=2, keepdim=True)
+    if pad_bottom > 0:
+        gx[:, :, -1:, :, :] += gy[:, :, pad_top + h_v :, pad_left : pad_left + w_v, :].sum(dim=2, keepdim=True)
+    if pad_left > 0:
+        col = gy[:, :, pad_top : pad_top + h_v, :pad_left, :].sum(dim=3, keepdim=True)
+        if pad_top > 0:
+            col[:, :, 0:1, :, :] += gy[:, :, :pad_top, :pad_left, :].sum(dim=(2, 3), keepdim=True)
+        if pad_bottom > 0:
+            col[:, :, -1:, :, :] += gy[:, :, pad_top + h_v :, :pad_left, :].sum(dim=(2, 3), keepdim=True)
+        gx[:, :, :, 0:1, :] += col
+    if pad_right > 0:
+        col = gy[:, :, pad_top : pad_top + h_v, pad_left + w_v :, :].sum(dim=3, keepdim=True)
+        if pad_top > 0:
+            col[:, :, 0:1, :, :] += gy[:, :, :pad_top, pad_left + w_v :, :].sum(dim=(2, 3), keepdim=True)
+        if pad_bottom > 0:
+            col[:, :, -1:, :, :] += gy[:, :, pad_top + h_v :, pad_left + w_v :, :].sum(dim=(2, 3), keepdim=True)
+        gx[:, :, :, -1:, :] += col
+    return gx
 
-    Returns ``(B, heads, H, W, kh * kw, D)``.
-    When ``H >= span_h`` and ``W >= span_w`` (the common case), uses ``F.unfold``
-    with ``padding=0`` followed by replicate edge padding on the unfolded grid.
-    This is mathematically identical to NATTEN's clamped shifted-border windows
-    while avoiding slow ``index_select`` atomic scatter-add in backward.
+
+class _FastNATTEN2DQKRPB(torch.autograd.Function):
+    """Memory-efficient exact NATTEN 2D QK+RPB autograd function.
+
+    Saves only ``(query, key)`` (never the ``(B, heads, H, W, K*K, D)`` unfolded
+    tensor), cutting VRAM by ~20-50x while keeping exact shifted-border windows
+    and full ``(2*K-1, 2*K-1)`` RPB gradients without GPU atomic scatter-add.
     """
-    b, heads, h, w, dim = x.shape
-    span_h = (kh - 1) * dh + 1
-    span_w = (kw - 1) * dw + 1
 
-    if h >= span_h and w >= span_w:
-        # (B*heads, D, H, W)
-        x_nchw = x.permute(0, 1, 4, 2, 3).contiguous().view(b * heads, dim, h, w)
-        # Valid windows: (B*heads, D*kh*kw, h_v * w_v)
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        rpb: torch.Tensor | None,
+        kh: int,
+        kw: int,
+        dh: int,
+        dw: int,
+    ) -> torch.Tensor:
+        b, heads, h, w, _ = query.shape
+        span_h = (kh - 1) * dh + 1
+        span_w = (kw - 1) * dw + 1
         h_v = h - span_h + 1
         w_v = w - span_w + 1
-        unfolded = F.unfold(
-            x_nchw,
-            kernel_size=(kh, kw),
-            dilation=(dh, dw),
-            padding=0,
-            stride=1,
-        ).view(b * heads, dim * kh * kw, h_v, w_v)
         pad_top = (kh // 2) * dh
         pad_bottom = h - h_v - pad_top
         pad_left = (kw // 2) * dw
         pad_right = w - w_v - pad_left
-        if pad_top or pad_bottom or pad_left or pad_right:
-            unfolded = F.pad(unfolded, (pad_left, pad_right, pad_top, pad_bottom), mode="replicate")
-        # (B, heads, D, kh*kw, H, W) -> (B, heads, H, W, kh*kw, D)
-        return unfolded.view(b, heads, dim, kh * kw, h, w).permute(0, 1, 4, 5, 3, 2)
 
-    ih, _ = _shifted_window_indices_1d(h, kh, dh, x.device)
-    iw, _ = _shifted_window_indices_1d(w, kw, dw, x.device)
-    return _gather_2d_windows(x, ih, iw)
+        ctx.save_for_backward(query, key)
+        ctx.has_rpb = rpb is not None
+        ctx.rpb_dtype = rpb.dtype if rpb is not None else query.dtype
+        ctx.key_dtype = key.dtype
+        ctx.dims = (kh, kw, dh, dw, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right)
+
+        key_q = key.to(dtype=query.dtype)
+        attn = torch.empty((b, heads, h, w, kh * kw), device=query.device, dtype=query.dtype)
+        k_idx = 0
+        for ky in range(kh):
+            y0 = ky * dh
+            for kx in range(kw):
+                x0 = kx * dw
+                k_slice = key_q[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :]
+                k_pad = _replicate_pad_hw(k_slice, pad_top, pad_bottom, pad_left, pad_right)
+                attn[..., k_idx] = (query * k_pad).sum(dim=-1)
+                k_idx += 1
+
+        if rpb is not None:
+            attn = _apply_rpb_fast(attn, rpb, kh, kw, dh, dw)
+        return attn
+
+    @staticmethod
+    def backward(ctx, grad_attn: torch.Tensor):
+        query, key = ctx.saved_tensors
+        kh, kw, dh, dw, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right = ctx.dims
+        _, heads, h, w, _ = query.shape
+        ga = grad_attn.to(dtype=query.dtype)
+
+        grad_q = torch.zeros_like(query)
+        grad_k = torch.zeros_like(key)
+        k_idx = 0
+        for ky in range(kh):
+            y0 = ky * dh
+            for kx in range(kw):
+                x0 = kx * dw
+                ga_k = ga[..., k_idx : k_idx + 1]
+                k_slice = key[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :]
+                k_pad = _replicate_pad_hw(k_slice, pad_top, pad_bottom, pad_left, pad_right)
+                grad_q.add_(ga_k * k_pad)
+
+                gk_full = ga_k * query
+                gk_valid = _replicate_pad_hw_adjoint(
+                    gk_full, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right
+                )
+                grad_k[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :].add_(gk_valid)
+                k_idx += 1
+
+        grad_rpb = None
+        if ctx.has_rpb:
+            grad_rpb = torch.zeros((heads, 2 * kh - 1, 2 * kw - 1), device=ga.device, dtype=torch.float32)
+            # Fast interior reduction (zero atomic contention)
+            c0_h = (kh - 1) - (kh // 2)
+            c0_w = (kw - 1) - (kw // 2)
+            ga_f32 = grad_attn.float()
+            y_end = h - pad_bottom
+            x_end = w - pad_right
+            if pad_top < y_end and pad_left < x_end:
+                interior_sum = ga_f32[:, :, pad_top:y_end, pad_left:x_end, :].sum(dim=(0, 2, 3))
+                grad_rpb[:, c0_h : c0_h + kh, c0_w : c0_w + kw] += interior_sum.view(heads, kh, kw)
+
+            # Exact border strips
+            if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
+                _, rh = _shifted_window_indices_1d(h, kh, dh, ga.device)
+                _, rw = _shifted_window_indices_1d(w, kw, dw, ga.device)
+
+                def _acc_border(y_s: slice, x_s: slice) -> None:
+                    rh_s = rh[y_s]
+                    rw_s = rw[x_s]
+                    hs, ws = rh_s.shape[0], rw_s.shape[0]
+                    if hs == 0 or ws == 0:
+                        return
+                    # Sum over batch first: (heads, hs, ws, kh*kw)
+                    g_sub = ga_f32[:, :, y_s, x_s, :].sum(dim=0)
+                    rh_g = rh_s[:, None, :, None].expand(hs, ws, kh, kw).reshape(-1)
+                    rw_g = rw_s[None, :, None, :].expand(hs, ws, kh, kw).reshape(-1)
+                    flat_rpb = rh_g * (2 * kw - 1) + rw_g
+                    grad_rpb.view(heads, -1).index_add_(1, flat_rpb, g_sub.reshape(heads, -1))
+
+                if pad_top > 0:
+                    _acc_border(slice(0, pad_top), slice(0, w))
+                if pad_bottom > 0:
+                    _acc_border(slice(y_end, h), slice(0, w))
+                if pad_top < y_end:
+                    if pad_left > 0:
+                        _acc_border(slice(pad_top, y_end), slice(0, pad_left))
+                    if pad_right > 0:
+                        _acc_border(slice(pad_top, y_end), slice(x_end, w))
+            grad_rpb = grad_rpb.to(dtype=ctx.rpb_dtype)
+
+        return grad_q, grad_k, grad_rpb, None, None, None, None
+
+
+class _FastNATTEN2DAV(torch.autograd.Function):
+    """Memory-efficient exact NATTEN 2D AV autograd function."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        attn: torch.Tensor,
+        value: torch.Tensor,
+        kh: int,
+        kw: int,
+        dh: int,
+        dw: int,
+    ) -> torch.Tensor:
+        _, _, h, w, _ = value.shape
+        span_h = (kh - 1) * dh + 1
+        span_w = (kw - 1) * dw + 1
+        h_v = h - span_h + 1
+        w_v = w - span_w + 1
+        pad_top = (kh // 2) * dh
+        pad_bottom = h - h_v - pad_top
+        pad_left = (kw // 2) * dw
+        pad_right = w - w_v - pad_left
+
+        ctx.save_for_backward(attn, value)
+        ctx.attn_dtype = attn.dtype
+        ctx.dims = (kh, kw, dh, dw, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right)
+
+        attn_v = attn.to(dtype=value.dtype)
+        out = torch.zeros_like(value)
+        k_idx = 0
+        for ky in range(kh):
+            y0 = ky * dh
+            for kx in range(kw):
+                x0 = kx * dw
+                v_slice = value[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :]
+                v_pad = _replicate_pad_hw(v_slice, pad_top, pad_bottom, pad_left, pad_right)
+                out.add_(attn_v[..., k_idx : k_idx + 1] * v_pad)
+                k_idx += 1
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        attn, value = ctx.saved_tensors
+        kh, kw, dh, dw, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right = ctx.dims
+        go = grad_out.to(dtype=value.dtype)
+        attn_v = attn.to(dtype=value.dtype)
+
+        grad_attn = torch.empty_like(attn_v)
+        grad_v = torch.zeros_like(value)
+        k_idx = 0
+        for ky in range(kh):
+            y0 = ky * dh
+            for kx in range(kw):
+                x0 = kx * dw
+                v_slice = value[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :]
+                v_pad = _replicate_pad_hw(v_slice, pad_top, pad_bottom, pad_left, pad_right)
+                grad_attn[..., k_idx] = (go * v_pad).sum(dim=-1)
+
+                gv_full = attn_v[..., k_idx : k_idx + 1] * go
+                gv_valid = _replicate_pad_hw_adjoint(
+                    gv_full, h_v, w_v, pad_top, pad_bottom, pad_left, pad_right
+                )
+                grad_v[:, :, y0 : y0 + h_v, x0 : x0 + w_v, :].add_(gv_valid)
+                k_idx += 1
+
+        return grad_attn.to(dtype=ctx.attn_dtype), grad_v, None, None, None, None
 
 
 def _gather_2d_windows(
@@ -209,10 +406,17 @@ def natten2dqkrpb(
     """
     kh, kw = _to_2tuple(kernel_size)
     dh, dw = _to_2tuple(dilation)
+    _, _, h, w, _ = query.shape
+    span_h = (kh - 1) * dh + 1
+    span_w = (kw - 1) * dw + 1
 
-    k_win = _extract_shifted_windows_2d(key, kh, kw, dh, dw)  # (B, heads, H, W, K2, D)
+    if h >= span_h and w >= span_w:
+        return _FastNATTEN2DQKRPB.apply(query, key, rpb, kh, kw, dh, dw)
+
+    ih, _ = _shifted_window_indices_1d(h, kh, dh, query.device)
+    iw, _ = _shifted_window_indices_1d(w, kw, dw, query.device)
+    k_win = _gather_2d_windows(key, ih, iw)
     attn = torch.matmul(query.unsqueeze(-2), k_win.transpose(-1, -2)).squeeze(-2)
-
     if rpb is not None:
         attn = _apply_rpb_fast(attn, rpb, kh, kw, dh, dw)
     return attn
@@ -234,8 +438,16 @@ def natten2dav(
     """
     kh, kw = _to_2tuple(kernel_size)
     dh, dw = _to_2tuple(dilation)
+    _, _, h, w, _ = value.shape
+    span_h = (kh - 1) * dh + 1
+    span_w = (kw - 1) * dw + 1
 
-    v_win = _extract_shifted_windows_2d(value, kh, kw, dh, dw)  # (B, heads, H, W, K2, D)
+    if h >= span_h and w >= span_w:
+        return _FastNATTEN2DAV.apply(attn, value, kh, kw, dh, dw)
+
+    ih, _ = _shifted_window_indices_1d(h, kh, dh, value.device)
+    iw, _ = _shifted_window_indices_1d(w, kw, dw, value.device)
+    v_win = _gather_2d_windows(value, ih, iw)
     return torch.matmul(attn.unsqueeze(-2), v_win).squeeze(-2)
 
 
