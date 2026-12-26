@@ -450,7 +450,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--basicirstd-dir", type=Path, default=Path("/content/third_party/BasicIRSTD"))
     parser.add_argument("--mist-dir", type=Path, default=Path("/content/third_party/MIST"))
     parser.add_argument("--model-class", type=str, default=None)
-    parser.add_argument("--input-layout", type=str, default="BTCHW", choices=("BTCHW", "BCTHW", "BTHW"))
+    parser.add_argument("--input-layout", type=str, default="BCTHW", choices=("BTCHW", "BCTHW", "BTHW"))
     parser.add_argument("--in-channels", type=int, default=1)
     parser.add_argument("--outputs-are-probs", type=str, default=None, choices=("true", "false"))
     parser.add_argument("--clip-len", type=int, default=5)

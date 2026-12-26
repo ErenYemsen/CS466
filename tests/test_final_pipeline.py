@@ -137,29 +137,49 @@ class TestFinalPipeline(unittest.TestCase):
         y = layer(torch.randn(1, 8, 8, 16))
         self.assertEqual(tuple(y.shape), (1, 8, 8, 16))
 
-        # Test MISTNet adapter importing natten via pure-PyTorch shim
+        # Test MISTNet adapter importing natten via pure-PyTorch shim (matching ShuCvlab/MIST layout & API)
         with tempfile.TemporaryDirectory() as tmpdir:
             mist_repo = Path(tmpdir) / "MIST"
-            (mist_repo / "model").mkdir(parents=True)
-            (mist_repo / "model" / "__init__.py").write_text("", encoding="utf-8")
-            (mist_repo / "model" / "MISTNet.py").write_text(
+            pkg = mist_repo / "deepmist" / "models" / "multiframe" / "MISTNet"
+            pkg.mkdir(parents=True)
+            for p in (
+                mist_repo / "deepmist",
+                mist_repo / "deepmist" / "models",
+                mist_repo / "deepmist" / "models" / "multiframe",
+                pkg,
+            ):
+                (p / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "model_MISTNet.py").write_text(
+                "import torch\n"
                 "import torch.nn as nn\n"
-                "from natten import NeighborhoodAttention2D\n"
-                "from natten.functional import natten2dqkrpb, natten2dav\n"
+                "from natten.functional import NATTEN2DQKRPBFunction, NATTEN2DAVFunction\n"
                 "class MISTNet(nn.Module):\n"
-                "    def __init__(self, num_frames=3):\n"
+                "    def __init__(self, num_frames=3, num_classes=1, in_channels=1, use_sufficiency_loss=False, deep_supervision=False):\n"
                 "        super().__init__()\n"
-                "        self.enc = nn.Conv2d(1, 8, 3, padding=1)\n"
-                "        self.na = NeighborhoodAttention2D(dim=8, num_heads=2, kernel_size=3)\n"
-                "        self.dec = nn.Conv2d(8, 1, 1)\n"
+                "        self.enc = nn.Conv2d(in_channels, 8, 3, padding=1)\n"
+                "        self.rpb = nn.Parameter(torch.zeros(1, 5, 5))\n"
+                "        self.dec = nn.Conv2d(8, num_classes, 1)\n"
                 "    def forward(self, x):\n"
-                "        f = self.enc(x[:, -1])\n"
-                "        f = self.na(f.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)\n"
-                "        return self.dec(f)\n",
+                "        b, c, t, h, w = x.shape\n"
+                "        f = self.enc(x[:, :, -1])\n"
+                "        q = f.unsqueeze(1).permute(0, 1, 3, 4, 2)\n"
+                "        attn = NATTEN2DQKRPBFunction.apply(q, q, self.rpb, 3, 1).softmax(dim=-1)\n"
+                "        out = NATTEN2DAVFunction.apply(attn, q, 3, 1).permute(0, 1, 4, 2, 3).contiguous().view(b, 8, h, w)\n"
+                "        return self.dec(out)\n",
                 encoding="utf-8",
             )
+            mod_keys = (
+                "natten",
+                "natten.functional",
+                "natten.natten2d",
+                "deepmist",
+                "deepmist.models",
+                "deepmist.models.multiframe",
+                "deepmist.models.multiframe.MISTNet",
+                "deepmist.models.multiframe.MISTNet.model_MISTNet",
+            )
             old_path = list(sys.path)
-            saved_mods = {k: sys.modules.pop(k) for k in ("natten", "natten.functional", "natten.natten2d", "model", "model.MISTNet") if k in sys.modules}
+            saved_mods = {k: sys.modules.pop(k) for k in mod_keys if k in sys.modules}
             try:
                 backend = ensure_natten_available(force_shim=True)
                 self.assertEqual(backend, "pure_pytorch_shim")
@@ -169,7 +189,7 @@ class TestFinalPipeline(unittest.TestCase):
                 self.assertTrue(bool((pred >= 0.0).all() and (pred <= 1.0).all()))
             finally:
                 sys.path[:] = old_path
-                for k in ("natten", "natten.functional", "natten.natten2d", "model", "model.MISTNet"):
+                for k in mod_keys:
                     sys.modules.pop(k, None)
                 sys.modules.update(saved_mods)
 

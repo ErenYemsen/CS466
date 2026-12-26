@@ -215,6 +215,33 @@ class NeighborhoodAttention2D(nn.Module):
         return self.proj_drop(self.proj(out))
 
 
+class NATTEN2DQKRPBFunction:
+    """Drop-in ``.apply(...)`` wrapper matching legacy ``natten==0.14.6`` autograd API."""
+
+    @staticmethod
+    def apply(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        rpb: torch.Tensor | None,
+        kernel_size: int | tuple[int, int],
+        dilation: int | tuple[int, int] = 1,
+    ) -> torch.Tensor:
+        return natten2dqkrpb(query, key, rpb, kernel_size=kernel_size, dilation=dilation)
+
+
+class NATTEN2DAVFunction:
+    """Drop-in ``.apply(...)`` wrapper matching legacy ``natten==0.14.6`` autograd API."""
+
+    @staticmethod
+    def apply(
+        attn: torch.Tensor,
+        value: torch.Tensor,
+        kernel_size: int | tuple[int, int],
+        dilation: int | tuple[int, int] = 1,
+    ) -> torch.Tensor:
+        return natten2dav(attn, value, kernel_size=kernel_size, dilation=dilation)
+
+
 def ensure_natten_available(force_shim: bool = False) -> str:
     """Ensure ``natten`` and its 2D functional symbols are importable."""
     if not force_shim:
@@ -222,16 +249,25 @@ def ensure_natten_available(force_shim: bool = False) -> str:
             native = importlib.import_module("natten")
             func_mod = importlib.import_module("natten.functional")
             has_na2d_cls = hasattr(native, "NeighborhoodAttention2D")
-            has_legacy_fns = hasattr(func_mod, "natten2dqkrpb") and hasattr(func_mod, "natten2dav")
+            has_legacy_fns = (
+                hasattr(func_mod, "natten2dqkrpb")
+                and hasattr(func_mod, "natten2dav")
+                and hasattr(func_mod, "NATTEN2DQKRPBFunction")
+                and hasattr(func_mod, "NATTEN2DAVFunction")
+            )
             if has_na2d_cls and has_legacy_fns:
                 return "native"
             if not hasattr(func_mod, "natten2dqkrpb"):
                 setattr(func_mod, "natten2dqkrpb", natten2dqkrpb)
             if not hasattr(func_mod, "natten2dav"):
                 setattr(func_mod, "natten2dav", natten2dav)
+            if not hasattr(func_mod, "NATTEN2DQKRPBFunction"):
+                setattr(func_mod, "NATTEN2DQKRPBFunction", NATTEN2DQKRPBFunction)
+            if not hasattr(func_mod, "NATTEN2DAVFunction"):
+                setattr(func_mod, "NATTEN2DAVFunction", NATTEN2DAVFunction)
             if not has_na2d_cls:
                 setattr(native, "NeighborhoodAttention2D", NeighborhoodAttention2D)
-            print("[MISTNet] Patched installed natten with legacy natten2dqkrpb/natten2dav compatibility.")
+            print("[MISTNet] Patched installed natten with legacy NATTEN2D compatibility.")
             return "native_with_legacy_shim"
         except Exception:
             pass
@@ -242,6 +278,8 @@ def ensure_natten_available(force_shim: bool = False) -> str:
 
     func_mod.natten2dqkrpb = natten2dqkrpb  # type: ignore[attr-defined]
     func_mod.natten2dav = natten2dav  # type: ignore[attr-defined]
+    func_mod.NATTEN2DQKRPBFunction = NATTEN2DQKRPBFunction  # type: ignore[attr-defined]
+    func_mod.NATTEN2DAVFunction = NATTEN2DAVFunction  # type: ignore[attr-defined]
     func_mod.na2d_qk = natten2dqkrpb  # type: ignore[attr-defined]
     func_mod.na2d_av = natten2dav  # type: ignore[attr-defined]
     func_mod.na2d = na2d  # type: ignore[attr-defined]

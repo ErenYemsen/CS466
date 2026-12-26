@@ -24,7 +24,7 @@ def train_mistnet(
     mask_root: Path | None = None,
     mist_dir: Path | None = Path("/content/third_party/MIST"),
     model_class: str | None = None,
-    input_layout: InputLayout = "BTCHW",
+    input_layout: InputLayout = "BCTHW",
     in_channels: int = 1,
     outputs_are_probs: bool = False,
     clip_len: int = 5,
@@ -152,7 +152,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--mist-dir", type=Path, default=Path("/content/third_party/MIST"))
     parser.add_argument("--model-class", type=str, default=None)
-    parser.add_argument("--input-layout", type=str, default="BTCHW", choices=("BTCHW", "BCTHW", "BTHW"))
+    parser.add_argument("--input-layout", type=str, default="BCTHW", choices=("BTCHW", "BCTHW", "BTHW"))
     parser.add_argument("--in-channels", type=int, default=1)
     parser.add_argument("--outputs-are-probs", action="store_true")
     parser.add_argument("--clip-len", type=int, default=5)

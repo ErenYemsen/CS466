@@ -206,7 +206,7 @@ def load_basicirstd_model(
 def load_mistnet_model(
     mist_dir: str | Path | None = None,
     clip_len: int = 5,
-    input_layout: InputLayout = "BTCHW",
+    input_layout: InputLayout = "BCTHW",
     in_channels: int = 1,
     outputs_are_probs: bool = False,
     model_class: str | None = None,
@@ -234,6 +234,25 @@ def load_mistnet_model(
     natten_backend = ensure_natten_available(force_shim=force_natten_shim)
     _add_sys_path(repo)
 
+    def _instantiate(cls: Any) -> nn.Module:
+        for kwargs in (
+            {
+                "num_frames": clip_len,
+                "num_classes": 1,
+                "in_channels": in_channels,
+                "use_sufficiency_loss": False,
+                "deep_supervision": False,
+            },
+            {"num_frames": clip_len, "in_channels": in_channels},
+            {"num_frames": clip_len},
+            {},
+        ):
+            try:
+                return cls(**kwargs)
+            except TypeError:
+                continue
+        return cls()
+
     def _wrap(model: nn.Module) -> MaskModelAdapter:
         adapter = MaskModelAdapter(
             model,
@@ -246,14 +265,12 @@ def load_mistnet_model(
 
     if model_class is not None:
         cls = _import_class_spec(model_class)
-        try:
-            model = cls(num_frames=clip_len)
-        except TypeError:
-            model = cls()
-        return _wrap(model)
+        return _wrap(_instantiate(cls))
 
-    # Probe common MIST repository entry points
+    # Official ShuCvlab/MIST path first, followed by generic fallbacks
     candidates = [
+        ("deepmist.models.multiframe.MISTNet.model_MISTNet", "MISTNet"),
+        ("deepmist.models", "MISTNet"),
         ("model.MISTNet", "MISTNet"),
         ("models.MISTNet", "MISTNet"),
         ("model.mistnet", "MISTNet"),
@@ -266,12 +283,7 @@ def load_mistnet_model(
         try:
             mod = importlib.import_module(mod_name)
             if hasattr(mod, cls_name):
-                cls = getattr(mod, cls_name)
-                try:
-                    model = cls(num_frames=clip_len)
-                except TypeError:
-                    model = cls()
-                return _wrap(model)
+                return _wrap(_instantiate(getattr(mod, cls_name)))
         except Exception as exc:
             last_err = exc
 
