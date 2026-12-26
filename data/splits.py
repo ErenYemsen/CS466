@@ -718,7 +718,21 @@ def main() -> None:
         test_ids: list[str] | None = None
         test_list_path = args.test_list or (args.root / "test.txt")
         if test_list_path.is_file():
-            test_ids = [s for s in _read_sequence_list(test_list_path) if s in seqs]
+            id_to_seq = {
+                _extract_trailing_int_id(k): k
+                for k in seqs.keys()
+                if _extract_trailing_int_id(k) is not None
+            }
+            matched: list[str] = []
+            seen_m: set[str] = set()
+            for raw_entry in _read_sequence_list(test_list_path):
+                first_part = raw_entry.replace("\\", "/").split("/")[0].strip()
+                cand = first_part if first_part in seqs else id_to_seq.get(_extract_trailing_int_id(first_part) or "")
+                if cand and cand not in seen_m:
+                    seen_m.add(cand)
+                    matched.append(cand)
+            if matched:
+                test_ids = matched
 
         low_snr_ids: list[str] | None = None
         if args.hard_list is not None and args.hard_list.is_file():
