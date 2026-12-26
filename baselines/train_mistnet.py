@@ -43,6 +43,7 @@ def train_mistnet(
     augment: bool = True,
     overfit_samples: int | None = None,
     frame_stride: int = 1,
+    val_frame_stride: int = 1,
     use_mock: bool = False,
     seed: int = 42,
     device_str: str | None = None,
@@ -80,7 +81,7 @@ def train_mistnet(
         img_size=(img_size, img_size),
         augment=False,
         max_samples=overfit_samples,
-        frame_stride=1,
+        frame_stride=val_frame_stride if overfit_samples is None else 1,
         compute_gt_boxes=True,
         seed=seed,
     )
@@ -171,6 +172,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--overfit-samples", type=int, default=None)
     parser.add_argument("--frame-stride", type=int, default=1, help="Subsample every N-th training frame per sequence.")
+    parser.add_argument("--val-frame-stride", type=int, default=1, help="Subsample every N-th validation frame per sequence.")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -204,6 +206,7 @@ def main() -> None:
         augment=not args.no_augment,
         overfit_samples=args.overfit_samples,
         frame_stride=args.frame_stride,
+        val_frame_stride=args.val_frame_stride,
         use_mock=args.mock,
         seed=args.seed,
     )
