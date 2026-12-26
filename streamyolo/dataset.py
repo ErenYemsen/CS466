@@ -153,8 +153,9 @@ class StreamYOLOIRSTDDataset(Dataset):
         def _load_boxes(rel: str) -> tuple[str, tuple[np.ndarray, int, int]]:
             mask_gray = self._read_gray(self.mask_root / rel)
             orig_h, orig_w = mask_gray.shape[:2]
+            norm_mask = mask_gray.astype(np.float32) / (255.0 if mask_gray.max() > 1 else 1.0)
             boxes = mask_to_boxes(
-                mask_gray.astype(np.float32) / 255.0,
+                norm_mask,
                 threshold=self.mask_threshold,
                 connectivity=self.connectivity,
                 min_area=self.min_area,
@@ -205,8 +206,9 @@ class StreamYOLOIRSTDDataset(Dataset):
         else:
             mask_gray = self._read_gray(mask_path)
             orig_h, orig_w = curr_gray.shape[:2]
+            norm_mask = mask_gray.astype(np.float32) / (255.0 if mask_gray.max() > 1 else 1.0)
             gt_boxes_orig = mask_to_boxes(
-                mask_gray.astype(np.float32) / 255.0,
+                norm_mask,
                 threshold=self.mask_threshold,
                 connectivity=self.connectivity,
                 min_area=self.min_area,

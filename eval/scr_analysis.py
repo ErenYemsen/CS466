@@ -77,6 +77,9 @@ def compute_target_scr(
 
     mu_b = float(np.mean(bg_pixels))
     sigma_b = float(np.std(bg_pixels))
+    # Guard constant-background patches (sigma_b == 0) from exploding to 1e6.
+    if sigma_b < eps:
+        return 0.0 if abs(mu_t - mu_b) < eps else float(abs(mu_t - mu_b))
     return abs(mu_t - mu_b) / (sigma_b + eps)
 
 

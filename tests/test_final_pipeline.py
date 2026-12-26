@@ -122,6 +122,8 @@ class TestFinalPipeline(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (1, 2, 8, 8, 4))
         out.sum().backward()
         self.assertIsNotNone(q.grad)
+        # Verify ALL 2 * 5 * 5 = 50 RPB parameters receive non-zero gradients (no dead outer ring)
+        self.assertEqual(int((rpb.grad.abs() > 0).sum().item()), rpb.numel())
 
         out_na2d = na2d(
             torch.randn(1, 8, 8, 2, 4),
@@ -365,6 +367,66 @@ class TestFinalPipeline(unittest.TestCase):
                 device_str="cpu",
             )
             self.assertTrue(qual_out.exists())
+
+    def test_audit_regression_fixes(self) -> None:
+        import csv
+        from baselines.dataset import _resize_image_and_mask
+        from eval.scr_analysis import compute_target_scr
+
+        # 1. {0, 1} binary masks must not lose targets in either StreamYOLO or Baseline loaders
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "images" / "s1").mkdir(parents=True)
+            (tmp / "masks" / "s1").mkdir(parents=True)
+            img = np.full((64, 64), 40, dtype=np.uint8)
+            msk01 = np.zeros((64, 64), dtype=np.uint8)
+            msk01[20:22, 20:22] = 1  # {0, 1} binary mask instead of {0, 255}
+            cv2.imwrite(str(tmp / "images/s1/0000.png"), img)
+            cv2.imwrite(str(tmp / "masks/s1/0000.png"), msk01)
+            manifest = save_split_manifest(
+                {
+                    "splits": {"train": [], "val": [], "test": ["s1"]},
+                    "frames": {"s1": ["s1/0000.png"]},
+                    "masks": {"s1": ["s1/0000.png"]},
+                },
+                tmp / "m.json",
+            )
+            sy_ds = StreamYOLOIRSTDDataset(manifest, "test", tmp / "images", tmp / "masks", img_size=(64, 64))
+            bl_ds = BaselineSingleFrameDataset(manifest, "test", tmp / "images", tmp / "masks", img_size=(64, 64))
+            self.assertEqual(len(sy_ds[0]["gt_boxes_orig"]), 1)
+            self.assertEqual(len(bl_ds[0]["gt_boxes_orig"]), 1)
+            self.assertGreater(float(bl_ds[0]["mask"].sum().item()), 0.0)
+
+        # 2. Downscaling 1-px target mask must preserve the target pixel
+        big_img = np.zeros((1080, 1920), dtype=np.uint8)
+        big_msk = np.zeros((1080, 1920), dtype=np.uint8)
+        big_msk[500, 900] = 255
+        _, small_msk = _resize_image_and_mask(big_img, big_msk, (512, 512))
+        self.assertGreater(int((small_msk > 0).sum()), 0)
+
+        # 3. compute_box_ap must not overwrite duplicate image_id entries
+        dup_records = [
+            {"image_id": "dup", "height": 64, "width": 64, "gt_boxes": [[10, 10, 12, 12]], "pred_boxes": [[10, 10, 12, 12]], "pred_scores": [0.9]},
+            {"image_id": "dup", "height": 64, "width": 64, "gt_boxes": [[30, 30, 32, 32]], "pred_boxes": [[30, 30, 32, 32]], "pred_scores": [0.8]},
+        ]
+        self.assertAlmostEqual(compute_box_ap(dup_records, criterion="center_distance", threshold=3.0), 1.0, places=5)
+
+        # 4. Constant-background SCR must not blow up to 1e6
+        const_img = np.full((64, 64), 50.0, dtype=np.float32)
+        const_img[20:22, 20:22] = 60.0
+        scr_val = compute_target_scr(const_img, [20, 20, 22, 22])
+        self.assertLess(scr_val, 100.0)
+
+        # 5. results/experiment_log.csv must have consistent column counts and clean fps_t4
+        csv_path = Path("results/experiment_log.csv")
+        if csv_path.exists():
+            with csv_path.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.reader(f))
+            header = rows[0]
+            fps_idx = header.index("fps_t4")
+            for row in rows[1:]:
+                self.assertEqual(len(row), len(header))
+                self.assertEqual(row[fps_idx], "")
 
 
 if __name__ == "__main__":

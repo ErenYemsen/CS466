@@ -303,13 +303,12 @@ def compute_box_ap(
     nwd_c: float = 6.0,
 ) -> float:
     """Compute continuous precision-recall Average Precision (AP) under an IRSTD box criterion."""
-    gt_by_img: dict[str, np.ndarray] = {}
-    matched_by_img: dict[str, np.ndarray] = {}
-    all_preds: list[tuple[float, str, np.ndarray]] = []
+    gt_by_frame: list[np.ndarray] = []
+    matched_by_frame: list[np.ndarray] = []
+    all_preds: list[tuple[float, int, np.ndarray]] = []
     total_gt = 0
 
-    for rec in frame_records:
-        img_id = str(rec["image_id"])
+    for frame_idx, rec in enumerate(frame_records):
         gt = np.asarray(rec["gt_boxes"], dtype=np.float64).reshape(-1, 4)
         pred = np.asarray(rec["pred_boxes"], dtype=np.float64).reshape(-1, 4)
         scores_raw = rec.get("pred_scores")
@@ -318,11 +317,11 @@ def compute_box_ap(
             if scores_raw is not None
             else np.ones((len(pred),), dtype=np.float64)
         )
-        gt_by_img[img_id] = gt
-        matched_by_img[img_id] = np.zeros((len(gt),), dtype=bool)
+        gt_by_frame.append(gt)
+        matched_by_frame.append(np.zeros((len(gt),), dtype=bool))
         total_gt += len(gt)
         for p_box, sc in zip(pred, scores):
-            all_preds.append((float(sc), img_id, p_box))
+            all_preds.append((float(sc), frame_idx, p_box))
 
     if total_gt == 0 or not all_preds:
         return 0.0
@@ -331,19 +330,19 @@ def compute_box_ap(
     tp = np.zeros((len(all_preds),), dtype=np.float64)
     fp = np.zeros((len(all_preds),), dtype=np.float64)
 
-    for idx, (_, img_id, p_box) in enumerate(all_preds):
-        gt = gt_by_img[img_id]
+    for idx, (_, frame_idx, p_box) in enumerate(all_preds):
+        gt = gt_by_frame[frame_idx]
         if len(gt) == 0:
             fp[idx] = 1.0
             continue
         p_arr = p_box.reshape(1, 4)
-        used = matched_by_img[img_id]
+        used = matched_by_frame[frame_idx]
         if criterion == "center_distance":
             vals = _compute_center_dist_matrix(gt, p_arr)[:, 0]
             valid = (vals <= threshold) & (~used)
             if np.any(valid):
                 best_g = int(np.argmin(np.where(valid, vals, np.inf)))
-                matched_by_img[img_id][best_g] = True
+                matched_by_frame[frame_idx][best_g] = True
                 tp[idx] = 1.0
             else:
                 fp[idx] = 1.0
@@ -352,7 +351,7 @@ def compute_box_ap(
             valid = (vals >= threshold) & (~used)
             if np.any(valid):
                 best_g = int(np.argmax(np.where(valid, vals, -1.0)))
-                matched_by_img[img_id][best_g] = True
+                matched_by_frame[frame_idx][best_g] = True
                 tp[idx] = 1.0
             else:
                 fp[idx] = 1.0
@@ -361,7 +360,7 @@ def compute_box_ap(
             valid = (vals >= threshold) & (~used)
             if np.any(valid):
                 best_g = int(np.argmax(np.where(valid, vals, -1.0)))
-                matched_by_img[img_id][best_g] = True
+                matched_by_frame[frame_idx][best_g] = True
                 tp[idx] = 1.0
             else:
                 fp[idx] = 1.0

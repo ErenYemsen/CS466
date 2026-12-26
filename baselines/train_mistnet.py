@@ -120,6 +120,7 @@ def train_mistnet(
         "model_class": model_class,
         "input_layout": input_layout,
         "in_channels": in_channels,
+        "outputs_are_probs": outputs_are_probs,
         "clip_len": clip_len,
         "img_size": img_size,
         "frame_stride": frame_stride,

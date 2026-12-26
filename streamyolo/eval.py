@@ -11,6 +11,11 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None
+
 from eval.benchmark import count_parameters, measure_flops, measure_fps
 from eval.metrics import (
     DEFAULT_FROC_THRESHOLDS,
@@ -25,6 +30,22 @@ from streamyolo.dataset import StreamYOLOIRSTDDataset, streamyolo_collate_fn
 from streamyolo.model import build_streamyolo, load_pretrained_weights, postprocess_detections
 
 
+class _StreamYOLOOnPipeWrapper(torch.nn.Module):
+    """Wraps StreamYOLO in true streaming ``mode='on_pipe'`` (1x backbone per frame) for benchmarking."""
+
+    def __init__(self, model: torch.nn.Module, dummy_3ch: torch.Tensor) -> None:
+        super().__init__()
+        self.model = model
+        self.model.eval()
+        with torch.inference_mode():
+            _, buf = self.model(dummy_3ch, buffer=None, mode="on_pipe")
+        self._buffer = tuple(b.detach() for b in buf)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.model(x, buffer=self._buffer, mode="on_pipe")
+        return out
+
+
 @torch.inference_mode()
 def collect_streamyolo_predictions(
     model: torch.nn.Module,
@@ -32,13 +53,19 @@ def collect_streamyolo_predictions(
     device: torch.device,
     conf_thre: float = 0.01,
     nms_thre: float = 0.45,
+    progress_desc: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run inference over ``loader`` and return standard per-frame records in original image coords."""
     model.eval()
     frame_records: list[dict[str, Any]] = []
 
     use_amp = device.type == "cuda"
-    for batch in loader:
+    iterator = (
+        tqdm(loader, desc=progress_desc, dynamic_ncols=True, leave=False)
+        if (progress_desc is not None and tqdm is not None)
+        else loader
+    )
+    for batch in iterator:
         inputs = batch["inputs"].to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             raw_out = model(inputs, mode="off_pipe")
@@ -172,10 +199,19 @@ def evaluate_streamyolo_model(
     sweep_info: dict[str, Any] | None = None
 
     if sweep_threshold:
-        sweep_loader = val_loader if val_loader is not None else test_loader
+        if val_loader is None:
+            print("WARNING: --sweep-threshold requested without a non-empty val split; sweeping on test_loader.")
+            sweep_loader = test_loader
+        else:
+            sweep_loader = val_loader
         min_thr = min(float(t) for t in thresholds)
         val_records = collect_streamyolo_predictions(
-            model, sweep_loader, device=device, conf_thre=min(min_thr, 0.01), nms_thre=nms_thre
+            model,
+            sweep_loader,
+            device=device,
+            conf_thre=min(min_thr, 0.01),
+            nms_thre=nms_thre,
+            progress_desc="Val threshold sweep",
         )
         sweep_info = sweep_score_thresholds(
             val_records,
@@ -189,7 +225,12 @@ def evaluate_streamyolo_model(
     # Single pass at low conf threshold enables exact AP and FROC without extra GPU inference.
     collect_min_thr = min(selected_threshold, min(float(t) for t in froc_thresholds), 0.01)
     test_records = collect_streamyolo_predictions(
-        model, test_loader, device=device, conf_thre=collect_min_thr, nms_thre=nms_thre
+        model,
+        test_loader,
+        device=device,
+        conf_thre=collect_min_thr,
+        nms_thre=nms_thre,
+        progress_desc="Test eval + FROC",
     )
     criteria_res = evaluate_all_criteria(
         test_records,
@@ -224,13 +265,15 @@ def evaluate_streamyolo_model(
     bench_summary: dict[str, Any] = {}
     if run_benchmark:
         params_info = count_parameters(model)
-        dummy_6ch = torch.zeros((1, 6, img_size[0], img_size[1]), device=device)
-        fps_info = measure_fps(model, dummy_6ch, warmup=bench_warmup, iters=bench_iters)
-        flops_info = measure_flops(model, dummy_6ch)
+        dummy_3ch = torch.zeros((1, 3, img_size[0], img_size[1]), device=device)
+        on_pipe_wrapper = _StreamYOLOOnPipeWrapper(model, dummy_3ch).to(device)
+        fps_info = measure_fps(on_pipe_wrapper, dummy_3ch, warmup=bench_warmup, iters=bench_iters)
+        flops_info = measure_flops(on_pipe_wrapper, dummy_3ch)
         bench_summary = {
             "params_m": params_info["total_params_m"],
             "flops_g": flops_info.get("flops_g"),
             "macs_g": flops_info.get("macs_g"),
+            "benchmark_mode": "on_pipe",
             **fps_info,
         }
 

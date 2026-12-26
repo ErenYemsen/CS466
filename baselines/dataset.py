@@ -37,6 +37,12 @@ def _read_gray(path: Path) -> np.ndarray:
     return img
 
 
+def _normalize_mask_float(mask: np.ndarray) -> np.ndarray:
+    """Normalize both ``{0, 255}`` and ``{0, 1}`` binary masks into ``[0.0, 1.0]``."""
+    arr = mask.astype(np.float32)
+    return arr / 255.0 if arr.max() > 1.0 else arr
+
+
 def _resize_image_and_mask(
     img: np.ndarray,
     mask: np.ndarray,
@@ -45,10 +51,16 @@ def _resize_image_and_mask(
     if img_size is None:
         return img, mask
     target_h, target_w = int(img_size[0]), int(img_size[1])
-    if img.shape[:2] == (target_h, target_w):
+    h, w = img.shape[:2]
+    if (h, w) == (target_h, target_w):
         return img, mask
     img_r = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-    mask_r = cv2.resize(mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+    # When downscaling, INTER_AREA > 0 preserves 1-px targets that INTER_NEAREST can drop.
+    if target_h < h or target_w < w:
+        mask_bin = (mask > 0).astype(np.uint8) * 255
+        mask_r = (cv2.resize(mask_bin, (target_w, target_h), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+    else:
+        mask_r = cv2.resize(mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
     return img_r, mask_r
 
 
@@ -131,7 +143,7 @@ class BaselineSingleFrameDataset(Dataset):
 
         if self.compute_gt_boxes:
             gt_boxes_orig = mask_to_boxes(
-                mask_orig.astype(np.float32) / 255.0,
+                _normalize_mask_float(mask_orig),
                 threshold=0.5,
                 connectivity=8,
                 min_area=1,
@@ -145,7 +157,7 @@ class BaselineSingleFrameDataset(Dataset):
             [img_proc], mask_proc = _augment_frames_and_mask([img_proc], mask_proc, rng=self.rng)
 
         img_t = torch.from_numpy(img_proc.astype(np.float32) / 255.0).unsqueeze(0)
-        mask_t = torch.from_numpy((mask_proc > 127).astype(np.float32)).unsqueeze(0)
+        mask_t = torch.from_numpy((_normalize_mask_float(mask_proc) >= 0.5).astype(np.float32)).unsqueeze(0)
 
         return {
             "image": img_t,
@@ -222,7 +234,7 @@ class BaselineMultiFrameDataset(Dataset):
 
         if self.compute_gt_boxes:
             gt_boxes_orig = mask_to_boxes(
-                mask_orig.astype(np.float32) / 255.0,
+                _normalize_mask_float(mask_orig),
                 threshold=0.5,
                 connectivity=8,
                 min_area=1,
@@ -246,7 +258,7 @@ class BaselineMultiFrameDataset(Dataset):
         # Shape: (T, 1, H, W)
         clip_arr = np.stack([f.astype(np.float32) / 255.0 for f in resized_clip], axis=0)[:, None, :, :]
         clip_t = torch.from_numpy(np.ascontiguousarray(clip_arr))
-        mask_t = torch.from_numpy((mask_proc > 127).astype(np.float32)).unsqueeze(0)
+        mask_t = torch.from_numpy((_normalize_mask_float(mask_proc) >= 0.5).astype(np.float32)).unsqueeze(0)
 
         return {
             "image": clip_t,

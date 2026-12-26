@@ -87,7 +87,8 @@ def select_sample_indices(
         msk = cv2.imread(str(msk_p), cv2.IMREAD_GRAYSCALE)
         if img is None or msk is None:
             continue
-        boxes = mask_to_boxes(msk.astype(np.float32) / 255.0, threshold=0.5, return_format="xyxy")
+        norm_msk = msk.astype(np.float32) / (255.0 if msk.max() > 1 else 1.0)
+        boxes = mask_to_boxes(norm_msk, threshold=0.5, return_format="xyxy")
         if len(boxes) == 0:
             continue
         try:
@@ -168,6 +169,7 @@ def _predict_indices_for_spec(
             clip_len=clip_len,
             input_layout=cfg.get("input_layout", "BTCHW"),
             in_channels=int(cfg.get("in_channels", 1)),
+            outputs_are_probs=bool(cfg.get("outputs_are_probs", False)),
             model_class=cfg.get("model_class"),
             use_mock=(kind == "mock_multi"),
         )

@@ -156,8 +156,8 @@ def upsert_experiment_log(csv_path: str | Path, row: Mapping[str, Any]) -> Path:
     updated = False
     for idx, old in enumerate(existing_rows):
         same_run = old.get("run_name", "") == target_run and target_run != ""
-        same_ds = (old.get("dataset", "") == target_ds) or (old.get("dataset", "") == "")
-        same_split = (old.get("split", "") == target_split) or (old.get("split", "") == "")
+        same_ds = old.get("dataset", "") == target_ds
+        same_split = old.get("split", "") == target_split
         if same_run and same_ds and same_split:
             merged = {col: (clean_row[col] if clean_row[col] != "" else old.get(col, "")) for col in fieldnames}
             existing_rows[idx] = merged
@@ -396,23 +396,19 @@ def generate_comparison_report(
                     bench_overrides[str(item["run_name"])] = item
 
     rows: list[dict[str, Any]] = []
-    scr_gt_map: dict[str, Sequence[Mapping[str, Any]]] = {}
-    scr_fp_map: dict[str, Sequence[Mapping[str, Any]]] = {}
+    grouped_runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for run in runs:
         rname = str(run.get("run_name", ""))
         row = build_log_row_from_result(run, benchmark_override=bench_overrides.get(rname))
         upsert_experiment_log(log_csv, row)
         rows.append(row)
-        label = _run_label(run)
-        if run.get("scr_analysis"):
-            scr_gt_map[label] = run["scr_analysis"]
-        if run.get("scr_false_alarms"):
-            scr_fp_map[label] = run["scr_false_alarms"]
+        g_key = (str(run.get("dataset", "default")), str(run.get("split", "test")))
+        grouped_runs.setdefault(g_key, []).append(run)
 
     md_path = out_dir / "summary_table.md"
     md_path.write_text(format_markdown_summary(rows), encoding="utf-8")
 
-    artifacts: dict[str, str | None] = {
+    artifacts: dict[str, Any] = {
         "csv": log_csv.as_posix(),
         "markdown": md_path.as_posix(),
         "froc_plot": None,
@@ -420,35 +416,83 @@ def generate_comparison_report(
         "scr_false_alarms_plot": None,
         "pd_vs_fps_plot": None,
         "training_curves_plot": None,
+        "per_group_plots": {},
     }
 
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    froc_out = out_dir / "froc_pd_vs_fa.png"
-    fig = plot_froc_comparison(runs, save_path=froc_out)
-    if fig is not None:
-        plt.close(fig)
-        artifacts["froc_plot"] = froc_out.as_posix()
+    def _slug(ds: str, sp: str) -> str:
+        raw = f"{ds}_{sp}".lower()
+        return "".join(ch if ch.isalnum() else "_" for ch in raw).strip("_")
 
-    if scr_gt_map:
-        scr_out = out_dir / "scr_comparison.png"
-        fig = plot_scr_comparison(scr_gt_map, save_path=scr_out)
-        plt.close(fig)
-        artifacts["scr_plot"] = scr_out.as_posix()
+    def _render_group(group_runs: list[dict[str, Any]], suffix: str, title_tag: str) -> dict[str, str | None]:
+        out_map: dict[str, str | None] = {
+            "froc_plot": None,
+            "scr_plot": None,
+            "scr_false_alarms_plot": None,
+            "pd_vs_fps_plot": None,
+        }
+        scr_gt_map = {_run_label(r): r["scr_analysis"] for r in group_runs if r.get("scr_analysis")}
+        scr_fp_map = {_run_label(r): r["scr_false_alarms"] for r in group_runs if r.get("scr_false_alarms")}
 
-    if scr_fp_map:
-        fp_out = out_dir / "scr_false_alarms.png"
-        fig = plot_scr_false_alarms(scr_fp_map, save_path=fp_out)
-        plt.close(fig)
-        artifacts["scr_false_alarms_plot"] = fp_out.as_posix()
+        froc_out = out_dir / f"froc_pd_vs_fa{suffix}.png"
+        fig = plot_froc_comparison(
+            group_runs,
+            save_path=froc_out,
+            title=f"FROC Curve ({title_tag}): Pd vs. Fa/frame" if title_tag else "FROC Curve: Detection Probability (Pd) vs. False Alarms per Frame",
+        )
+        if fig is not None:
+            plt.close(fig)
+            out_map["froc_plot"] = froc_out.as_posix()
 
-    fps_out = out_dir / "pd_vs_fps.png"
-    fig = plot_pd_vs_fps(runs, benchmark_overrides=bench_overrides, save_path=fps_out)
-    if fig is not None:
-        plt.close(fig)
-        artifacts["pd_vs_fps_plot"] = fps_out.as_posix()
+        if scr_gt_map:
+            scr_out = out_dir / f"scr_comparison{suffix}.png"
+            fig = plot_scr_comparison(
+                scr_gt_map,
+                save_path=scr_out,
+                title=f"Target Miss Rate across SCR Ranges ({title_tag})" if title_tag else "Target Miss Rate across SCR Ranges",
+            )
+            plt.close(fig)
+            out_map["scr_plot"] = scr_out.as_posix()
+
+        if scr_fp_map:
+            fp_out = out_dir / f"scr_false_alarms{suffix}.png"
+            fig = plot_scr_false_alarms(
+                scr_fp_map,
+                save_path=fp_out,
+                title=f"False Alarms per Frame across SCR Ranges ({title_tag})" if title_tag else "False Alarms per Frame across SCR Ranges",
+            )
+            plt.close(fig)
+            out_map["scr_false_alarms_plot"] = fp_out.as_posix()
+
+        fps_out = out_dir / f"pd_vs_fps{suffix}.png"
+        fig = plot_pd_vs_fps(
+            group_runs,
+            benchmark_overrides=bench_overrides,
+            save_path=fps_out,
+            title=f"Pd vs. FPS ({title_tag})" if title_tag else "Detection Probability (Pd) vs. Inference Speed (FPS)",
+        )
+        if fig is not None:
+            plt.close(fig)
+            out_map["pd_vs_fps_plot"] = fps_out.as_posix()
+
+        return out_map
+
+    if len(grouped_runs) == 1:
+        (ds, sp), g_runs = next(iter(grouped_runs.items()))
+        primary = _render_group(g_runs, suffix="", title_tag=f"{ds}:{sp}")
+        artifacts.update(primary)
+    elif len(grouped_runs) > 1:
+        # Render clean unmixed plots per (dataset, split) and also export primary group without suffix
+        primary_key = max(grouped_runs.keys(), key=lambda k: (k == ("MIST", "test"), len(grouped_runs[k])))
+        for (ds, sp), g_runs in sorted(grouped_runs.items()):
+            slug = _slug(ds, sp)
+            g_art = _render_group(g_runs, suffix=f"_{slug}", title_tag=f"{ds}:{sp}")
+            artifacts["per_group_plots"][f"{ds}:{sp}"] = g_art
+        primary = _render_group(grouped_runs[primary_key], suffix="", title_tag=f"{primary_key[0]}:{primary_key[1]}")
+        artifacts.update(primary)
 
     if checkpoints_dir is not None and Path(checkpoints_dir).exists():
         curves_out = out_dir / "training_curves.png"
@@ -457,7 +501,7 @@ def generate_comparison_report(
             plt.close(fig)
             artifacts["training_curves_plot"] = curves_out.as_posix()
 
-    return {"num_runs": len(runs), "artifacts": artifacts}
+    return {"num_runs": len(runs), "groups": [f"{d}:{s}" for d, s in sorted(grouped_runs)], "artifacts": artifacts}
 
 
 def _parse_args() -> argparse.Namespace:

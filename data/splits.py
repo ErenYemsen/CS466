@@ -608,6 +608,18 @@ def main() -> None:
             hard_list_path = args.hard_list or (args.root / "val_hard.txt")
             if hard_list_path.is_file():
                 hard_ids = _read_sequence_list(hard_list_path)
+                missing_hard = [s for s in hard_ids if s not in all_seqs]
+                if missing_hard:
+                    raise SystemExit(
+                        f"MIST-Hard sequence IDs not found under {img_dir}: {missing_hard[:10]}"
+                    )
+                leak_hard = sorted(
+                    set(hard_ids) & (set(manifest["splits"]["train"]) | set(manifest["splits"]["val"]))
+                )
+                if leak_hard:
+                    raise SystemExit(
+                        f"MIST-Hard sequence IDs overlap train/val split: {leak_hard[:10]}"
+                    )
                 manifest["splits"]["test_hard"] = hard_ids
                 manifest["counts"]["test_hard"] = len(hard_ids)
 

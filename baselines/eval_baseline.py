@@ -61,7 +61,8 @@ def sweep_mask_thresholds_online(
         for thr in thresholds
     }
 
-    for batch in loader:
+    iterator = tqdm(loader, desc="Val threshold sweep", dynamic_ncols=True, leave=False) if tqdm is not None else loader
+    for batch in iterator:
         inputs = batch["image"].to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
             probs = model(inputs)
@@ -165,8 +166,8 @@ def _collect_test_predictions_and_froc(
     model.eval()
     selected_records: list[dict[str, Any]] = []
     ap_records: list[dict[str, Any]] = []
-    ap_thr = min(0.05, float(selected_threshold))
-    froc_thrs = sorted({float(t) for t in froc_thresholds if float(t) >= 0.05})
+    ap_thr = min(0.01, float(selected_threshold))
+    froc_thrs = sorted({float(t) for t in froc_thresholds if float(t) > 0.0})
     if float(selected_threshold) not in froc_thrs:
         froc_thrs.append(float(selected_threshold))
         froc_thrs.sort()
@@ -176,7 +177,8 @@ def _collect_test_predictions_and_froc(
         for thr in froc_thrs
     }
 
-    for batch in loader:
+    iterator = tqdm(loader, desc="Test eval + FROC", dynamic_ncols=True, leave=False) if tqdm is not None else loader
+    for batch in iterator:
         inputs = batch["image"].to(device, non_blocking=True)
         with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
             probs = model(inputs)
@@ -353,7 +355,11 @@ def evaluate_baseline_model(
     sweep_info: dict[str, Any] | None = None
 
     if sweep_threshold:
-        sweep_loader = val_loader if val_loader is not None else test_loader
+        if val_loader is None:
+            print("WARNING: --sweep-threshold requested without a non-empty val split; sweeping on test_loader.")
+            sweep_loader = test_loader
+        else:
+            sweep_loader = val_loader
         sweep_info = sweep_mask_thresholds_online(
             model=model,
             loader=sweep_loader,
@@ -446,12 +452,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--model-class", type=str, default=None)
     parser.add_argument("--input-layout", type=str, default="BTCHW", choices=("BTCHW", "BCTHW", "BTHW"))
     parser.add_argument("--in-channels", type=int, default=1)
+    parser.add_argument("--outputs-are-probs", type=str, default=None, choices=("true", "false"))
     parser.add_argument("--clip-len", type=int, default=5)
     parser.add_argument("--split", type=str, default="test", help="Split name in manifest (e.g. test, test_hard, test_low_snr).")
     parser.add_argument("--val-split", type=str, default="val")
     parser.add_argument("--dataset", type=str, default="MIST")
     parser.add_argument("--run-name", type=str, default=None)
-    parser.add_argument("--img-size", type=int, default=512)
+    parser.add_argument("--img-size", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--threshold", type=float, default=0.1)
@@ -478,11 +485,16 @@ def main() -> None:
 
     is_multi = args.model in ("mist_net", "mock_multi")
     if is_multi:
+        if args.outputs_are_probs is not None:
+            outputs_are_probs = args.outputs_are_probs == "true"
+        else:
+            outputs_are_probs = bool(cfg.get("outputs_are_probs", False))
         model = load_mistnet_model(
             mist_dir=args.mist_dir,
             clip_len=clip_len,
             input_layout=cfg.get("input_layout", args.input_layout),
             in_channels=int(cfg.get("in_channels", args.in_channels)),
+            outputs_are_probs=outputs_are_probs,
             model_class=cfg.get("model_class", args.model_class),
             use_mock=(args.model == "mock_multi"),
         )
