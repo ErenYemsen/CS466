@@ -701,6 +701,20 @@ def main() -> None:
         img_dir = _find_first_subdir(args.root, IMAGE_SUBDIR_CANDIDATES) or args.root
         seqs = discover_sequences(img_dir)
 
+        mask_dir = (
+            args.mask_root
+            if args.mask_root is not None
+            else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
+        )
+        if mask_dir is not None:
+            mask_seqs = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
+        else:
+            mask_seqs = discover_mask_sequences(args.root, require_explicit_subdir=True)
+
+        # Ignore non-sequence helper folders (e.g. 'trajectory/' visualizations) that lack masks.
+        if mask_seqs:
+            seqs = {k: v for k, v in seqs.items() if k in mask_seqs}
+
         test_ids: list[str] | None = None
         test_list_path = args.test_list or (args.root / "test.txt")
         if test_list_path.is_file():
@@ -719,23 +733,15 @@ def main() -> None:
         )
         manifest["frames"] = _prefix_relative_paths(seqs, img_dir, args.root)
 
-        mask_dir = (
-            args.mask_root
-            if args.mask_root is not None
-            else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
-        )
-        if mask_dir is not None:
-            mask_seqs = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
-            if mask_seqs:
-                aligned = align_sequence_masks(seqs, mask_seqs)
+        if mask_seqs:
+            aligned = align_sequence_masks(seqs, mask_seqs)
+            if mask_dir is not None:
                 try:
                     manifest["masks"] = _prefix_relative_paths(aligned, mask_dir, args.root)
                 except ValueError:
                     manifest["masks"] = aligned
-        else:
-            mask_seqs = discover_mask_sequences(args.root, require_explicit_subdir=True)
-            if mask_seqs:
-                manifest["masks"] = align_sequence_masks(seqs, mask_seqs)
+            else:
+                manifest["masks"] = aligned
 
     out_path = save_split_manifest(manifest, args.output)
     has_masks = "masks" in manifest
