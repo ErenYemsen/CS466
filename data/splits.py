@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 DEFAULT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 IMAGE_SUBDIR_CANDIDATES = ("images", "image", "img", "imgs", "frames")
 MASK_SUBDIR_CANDIDATES = ("masks", "mask", "gt", "gts", "labels", "annotations")
+NUDT_MIRSDT_LOW_SNR_IDS = frozenset({"47", "56", "59", "76", "92", "101", "105", "119"})
 
 
 def _natural_sort_key(text: str) -> list[int | str]:
@@ -417,9 +418,75 @@ def load_split_manifest(path: str | Path) -> dict[str, Any]:
     return manifest
 
 
+def _extract_trailing_int_id(seq_name: str) -> str | None:
+    match = re.search(r"(\d+)$", seq_name.strip())
+    return str(int(match.group(1))) if match else None
+
+
+def create_nudt_mirsdt_split(
+    all_seq_names: Sequence[str],
+    test_seq_names: Sequence[str] | None = None,
+    low_snr_seq_names: Sequence[str] | None = None,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Create a NUDT-MIRSDT split manifest for zero-shot testing (and optional finetuning).
+
+    When ``test_seq_names`` is omitted, all discovered sequences are placed in ``test``
+    (zero-shot cross-dataset evaluation). Sequences matching official ``SNR <= 3`` IDs
+    (``[47, 56, 59, 76, 92, 101, 105, 119]``) are automatically grouped under
+    ``splits["test_low_snr"]``.
+    """
+    unique_all = sorted(set(all_seq_names), key=_natural_sort_key)
+    if len(unique_all) != len(all_seq_names):
+        raise ValueError("Duplicate sequence names found in all_seq_names")
+
+    if test_seq_names is None:
+        train_seqs: list[str] = []
+        val_seqs: list[str] = []
+        test_seqs = list(unique_all)
+    else:
+        test_seqs = sorted(set(test_seq_names), key=_natural_sort_key)
+        train_pool = [s for s in unique_all if s not in set(test_seqs)]
+        if len(train_pool) > 1:
+            rng = random.Random(seed)
+            shuffled = list(train_pool)
+            rng.shuffle(shuffled)
+            val_count = max(1, round(len(shuffled) * val_ratio))
+            val_seqs = sorted(shuffled[:val_count], key=_natural_sort_key)
+            train_seqs = sorted(shuffled[val_count:], key=_natural_sort_key)
+        else:
+            train_seqs = train_pool
+            val_seqs = []
+
+    _validate_disjoint_splits(train_seqs, val_seqs, test_seqs)
+
+    if low_snr_seq_names is not None:
+        low_snr_set = set(low_snr_seq_names)
+        test_low_snr = sorted([s for s in test_seqs if s in low_snr_set], key=_natural_sort_key)
+    else:
+        test_low_snr = sorted(
+            [s for s in test_seqs if _extract_trailing_int_id(s) in NUDT_MIRSDT_LOW_SNR_IDS],
+            key=_natural_sort_key,
+        )
+
+    counts = {"train": len(train_seqs), "val": len(val_seqs), "test": len(test_seqs)}
+    splits_dict: dict[str, list[str]] = {"train": train_seqs, "val": val_seqs, "test": test_seqs}
+    if test_low_snr:
+        splits_dict["test_low_snr"] = test_low_snr
+        counts["test_low_snr"] = len(test_low_snr)
+
+    return {
+        "dataset": "NUDT-MIRSDT",
+        "seed": seed,
+        "counts": counts,
+        "splits": splits_dict,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate deterministic sequence splits.")
-    parser.add_argument("--dataset", choices=("mist", "irdst"), required=True)
+    parser.add_argument("--dataset", choices=("mist", "irdst", "nudt_mirsdt"), required=True)
     parser.add_argument("--root", type=Path, required=True, help="Dataset image root directory.")
     parser.add_argument(
         "--test-root",
@@ -595,7 +662,7 @@ def main() -> None:
                     **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
                     **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
                 }
-    else:
+    elif args.dataset == "irdst":
         seqs = discover_sequences(args.root)
         scene_map = None
         if args.scene_map is not None:
@@ -618,6 +685,45 @@ def main() -> None:
         )
         if mask_seqs:
             manifest["masks"] = align_sequence_masks(seqs, mask_seqs)
+    elif args.dataset == "nudt_mirsdt":
+        img_dir = _find_first_subdir(args.root, IMAGE_SUBDIR_CANDIDATES) or args.root
+        seqs = discover_sequences(img_dir)
+
+        test_ids: list[str] | None = None
+        test_list_path = args.test_list or (args.root / "test.txt")
+        if test_list_path.is_file():
+            test_ids = [s for s in _read_sequence_list(test_list_path) if s in seqs]
+
+        low_snr_ids: list[str] | None = None
+        if args.hard_list is not None and args.hard_list.is_file():
+            low_snr_ids = _read_sequence_list(args.hard_list)
+
+        manifest = create_nudt_mirsdt_split(
+            list(seqs.keys()),
+            test_seq_names=test_ids,
+            low_snr_seq_names=low_snr_ids,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+        )
+        manifest["frames"] = _prefix_relative_paths(seqs, img_dir, args.root)
+
+        mask_dir = (
+            args.mask_root
+            if args.mask_root is not None
+            else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
+        )
+        if mask_dir is not None:
+            mask_seqs = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
+            if mask_seqs:
+                aligned = align_sequence_masks(seqs, mask_seqs)
+                try:
+                    manifest["masks"] = _prefix_relative_paths(aligned, mask_dir, args.root)
+                except ValueError:
+                    manifest["masks"] = aligned
+        else:
+            mask_seqs = discover_mask_sequences(args.root, require_explicit_subdir=True)
+            if mask_seqs:
+                manifest["masks"] = align_sequence_masks(seqs, mask_seqs)
 
     out_path = save_split_manifest(manifest, args.output)
     has_masks = "masks" in manifest

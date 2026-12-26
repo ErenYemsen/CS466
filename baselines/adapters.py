@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from baselines.natten_shim import ensure_natten_available
+
 InputLayout = Literal["BCHW", "BTCHW", "BCTHW", "BTHW"]
 
 
@@ -209,15 +211,18 @@ def load_mistnet_model(
     outputs_are_probs: bool = False,
     model_class: str | None = None,
     use_mock: bool = False,
+    force_natten_shim: bool = False,
 ) -> MaskModelAdapter:
-    """Load MISTNet from ``third_party/MIST`` (or a mock multi-frame model for offline tests)."""
+    """Load MISTNet from ``third_party/MIST`` (with automatic pure-PyTorch NATTEN shim)."""
     if use_mock:
-        return MaskModelAdapter(
+        adapter = MaskModelAdapter(
             MockMaskModel(multi_frame=True),
             outputs_are_probs=False,
             input_layout="BTCHW",
             in_channels=1,
         )
+        adapter.natten_backend = "mock"  # type: ignore[attr-defined]
+        return adapter
 
     if mist_dir is None:
         raise ValueError("Provide --mist-dir pointing to cloned ShuCvlab/MIST")
@@ -226,7 +231,18 @@ def load_mistnet_model(
         raise FileNotFoundError(
             f"MIST directory not found: {repo}. Clone https://github.com/ShuCvlab/MIST.git first."
         )
+    natten_backend = ensure_natten_available(force_shim=force_natten_shim)
     _add_sys_path(repo)
+
+    def _wrap(model: nn.Module) -> MaskModelAdapter:
+        adapter = MaskModelAdapter(
+            model,
+            outputs_are_probs=outputs_are_probs,
+            input_layout=input_layout,
+            in_channels=in_channels,
+        )
+        adapter.natten_backend = natten_backend  # type: ignore[attr-defined]
+        return adapter
 
     if model_class is not None:
         cls = _import_class_spec(model_class)
@@ -234,18 +250,14 @@ def load_mistnet_model(
             model = cls(num_frames=clip_len)
         except TypeError:
             model = cls()
-        return MaskModelAdapter(
-            model,
-            outputs_are_probs=outputs_are_probs,
-            input_layout=input_layout,
-            in_channels=in_channels,
-        )
+        return _wrap(model)
 
     # Probe common MIST repository entry points
     candidates = [
         ("model.MISTNet", "MISTNet"),
         ("models.MISTNet", "MISTNet"),
         ("model.mistnet", "MISTNet"),
+        ("models.mistnet", "MISTNet"),
         ("net", "MISTNet"),
         ("net", "Net"),
     ]
@@ -259,12 +271,7 @@ def load_mistnet_model(
                     model = cls(num_frames=clip_len)
                 except TypeError:
                     model = cls()
-                return MaskModelAdapter(
-                    model,
-                    outputs_are_probs=outputs_are_probs,
-                    input_layout=input_layout,
-                    in_channels=in_channels,
-                )
+                return _wrap(model)
         except Exception as exc:
             last_err = exc
 

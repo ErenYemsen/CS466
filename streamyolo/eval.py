@@ -1,4 +1,4 @@
-"""Evaluation, threshold sweep, SCR analysis, and benchmark CLI for StreamYOLO-IRSTD."""
+"""Evaluation, threshold sweep, FROC, AP, SCR (miss + FP) analysis, and benchmark CLI for StreamYOLO."""
 
 from __future__ import annotations
 
@@ -12,9 +12,15 @@ import torch
 from torch.utils.data import DataLoader
 
 from eval.benchmark import count_parameters, measure_flops, measure_fps
-from eval.metrics import DEFAULT_THRESHOLD_SWEEP, evaluate_all_criteria, sweep_score_thresholds
+from eval.metrics import (
+    DEFAULT_FROC_THRESHOLDS,
+    DEFAULT_THRESHOLD_SWEEP,
+    compute_froc_curve,
+    evaluate_all_criteria,
+    sweep_score_thresholds,
+)
 from eval.reporting import build_log_row_from_result, save_run_result_json, upsert_experiment_log
-from eval.scr_analysis import analyze_errors_by_scr, compute_target_scr
+from eval.scr_analysis import analyze_errors_by_scr, analyze_false_alarms_by_scr, compute_target_scr
 from streamyolo.dataset import StreamYOLOIRSTDDataset, streamyolo_collate_fn
 from streamyolo.model import build_streamyolo, load_pretrained_weights, postprocess_detections
 
@@ -66,42 +72,75 @@ def collect_streamyolo_predictions(
 def compute_scr_error_summary(
     frame_records: Sequence[dict[str, Any]],
     per_target_records: Sequence[dict[str, Any]],
+    per_fp_records: Sequence[dict[str, Any]] | None = None,
     bins: Sequence[float] = (0.0, 2.0, 5.0, 10.0, float("inf")),
     bg_margin: int = 10,
     guard_margin: int = 2,
-) -> list[dict[str, Any]]:
-    """Attach local target SCR to per-target match records and aggregate by SCR bin."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compute binned SCR miss-rate (GT) and false-alarm (FP) summaries."""
     frame_lookup = {rec["image_id"]: rec for rec in frame_records}
-    img_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    enriched: list[dict[str, Any]] = []
+    img_cache: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
 
-    for rec in per_target_records:
-        image_id = rec["image_id"]
+    def _get_img_mask(image_id: str) -> tuple[np.ndarray, np.ndarray | None] | None:
+        if image_id in img_cache:
+            return img_cache[image_id]
         frame = frame_lookup.get(image_id)
         if frame is None:
-            continue
-        if image_id not in img_cache:
-            img = cv2.imread(frame["curr_path"], cv2.IMREAD_GRAYSCALE)
-            mask = cv2.imread(frame["mask_path"], cv2.IMREAD_GRAYSCALE)
-            if img is None:
-                continue
-            img_cache[image_id] = (img, mask)
+            return None
+        img = cv2.imread(frame["curr_path"], cv2.IMREAD_GRAYSCALE)
+        mask = cv2.imread(frame["mask_path"], cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return None
+        img_cache[image_id] = (img, mask)
+        return img, mask
 
-        img, mask = img_cache[image_id]
-        gt_boxes = frame["gt_boxes"]
+    enriched_gt: list[dict[str, Any]] = []
+    for rec in per_target_records:
+        image_id = rec["image_id"]
+        loaded = _get_img_mask(image_id)
+        if loaded is None:
+            continue
+        img, mask = loaded
+        gt_boxes = frame_lookup[image_id]["gt_boxes"]
         gt_idx = int(rec["gt_idx"])
         other_boxes = [gt_boxes[i] for i in range(len(gt_boxes)) if i != gt_idx]
-        scr = compute_target_scr(
-            image=img,
-            box_xyxy=rec["gt_box"],
-            target_mask=mask,
-            bg_margin=bg_margin,
-            guard_margin=guard_margin,
-            other_boxes=other_boxes,
-        )
-        enriched.append({**rec, "scr": float(scr)})
+        try:
+            scr = compute_target_scr(
+                image=img,
+                box_xyxy=rec["gt_box"],
+                target_mask=mask,
+                bg_margin=bg_margin,
+                guard_margin=guard_margin,
+                other_boxes=other_boxes,
+            )
+            enriched_gt.append({**rec, "scr": float(scr)})
+        except ValueError:
+            continue
 
-    return analyze_errors_by_scr(enriched, bins=bins)
+    enriched_fp: list[dict[str, Any]] = []
+    for fp_rec in (per_fp_records or []):
+        image_id = fp_rec["image_id"]
+        loaded = _get_img_mask(image_id)
+        if loaded is None:
+            continue
+        img, _ = loaded
+        gt_boxes = frame_lookup[image_id]["gt_boxes"]
+        try:
+            scr = compute_target_scr(
+                image=img,
+                box_xyxy=fp_rec["pred_box"],
+                target_mask=None,
+                bg_margin=bg_margin,
+                guard_margin=guard_margin,
+                other_boxes=gt_boxes if len(gt_boxes) else None,
+            )
+            enriched_fp.append({**fp_rec, "scr": float(scr)})
+        except ValueError:
+            continue
+
+    gt_summary = analyze_errors_by_scr(enriched_gt, bins=bins)
+    fp_summary = analyze_false_alarms_by_scr(enriched_fp, total_frames=len(frame_records), bins=bins)
+    return gt_summary, fp_summary
 
 
 def evaluate_streamyolo_model(
@@ -110,12 +149,14 @@ def evaluate_streamyolo_model(
     device: torch.device,
     run_name: str,
     dataset_name: str,
+    split_name: str = "test",
     meta: dict[str, Any] | None = None,
     conf_thre: float = 0.1,
     nms_thre: float = 0.45,
     sweep_threshold: bool = False,
     val_loader: DataLoader | None = None,
     thresholds: Sequence[float] = DEFAULT_THRESHOLD_SWEEP,
+    froc_thresholds: Sequence[float] = DEFAULT_FROC_THRESHOLDS,
     center_thresh: float = 3.0,
     iou_thresh: float = 0.1,
     nwd_thresh: float = 0.5,
@@ -126,7 +167,7 @@ def evaluate_streamyolo_model(
     bench_warmup: int = 30,
     bench_iters: int = 200,
 ) -> dict[str, Any]:
-    """Run full unified evaluation, optional threshold sweep, SCR analysis, and benchmark."""
+    """Run full unified evaluation, optional threshold sweep, FROC, AP, SCR, and benchmark."""
     selected_threshold = float(conf_thre)
     sweep_info: dict[str, Any] | None = None
 
@@ -145,8 +186,10 @@ def evaluate_streamyolo_model(
         )
         selected_threshold = float(sweep_info["best_threshold"])
 
+    # Single pass at low conf threshold enables exact AP and FROC without extra GPU inference.
+    collect_min_thr = min(selected_threshold, min(float(t) for t in froc_thresholds), 0.01)
     test_records = collect_streamyolo_predictions(
-        model, test_loader, device=device, conf_thre=selected_threshold, nms_thre=nms_thre
+        model, test_loader, device=device, conf_thre=collect_min_thr, nms_thre=nms_thre
     )
     criteria_res = evaluate_all_criteria(
         test_records,
@@ -156,15 +199,25 @@ def evaluate_streamyolo_model(
         nwd_c=nwd_c,
         score_threshold=selected_threshold,
     )
+    froc_curve = compute_froc_curve(
+        test_records,
+        thresholds=froc_thresholds,
+        criterion="center_distance",
+        match_threshold=center_thresh,
+        nwd_c=nwd_c,
+    )
 
     scr_summary: list[dict[str, Any]] = []
+    scr_fp_summary: list[dict[str, Any]] = []
     if run_scr:
-        scr_summary = compute_scr_error_summary(
-            test_records, criteria_res["center_distance"]["per_target_records"]
+        scr_summary, scr_fp_summary = compute_scr_error_summary(
+            test_records,
+            criteria_res["center_distance"]["per_target_records"],
+            criteria_res["center_distance"]["per_fp_records"],
         )
 
     compact_metrics = {
-        name: {k: v for k, v in vals.items() if k != "per_target_records"}
+        name: {k: v for k, v in vals.items() if k not in ("per_target_records", "per_fp_records")}
         for name, vals in criteria_res.items()
     }
 
@@ -184,11 +237,14 @@ def evaluate_streamyolo_model(
     return {
         "run_name": run_name,
         "dataset": dataset_name,
+        "split": split_name,
         "threshold": selected_threshold,
         "meta": {"model_family": "streamyolo", **(meta or {})},
         "metrics": compact_metrics,
         "threshold_sweep": sweep_info,
+        "froc": froc_curve,
         "scr_analysis": scr_summary,
+        "scr_false_alarms": scr_fp_summary,
         "benchmark": bench_summary,
     }
 
@@ -199,7 +255,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, required=True, help="Split manifest JSON.")
     parser.add_argument("--image-root", type=Path, required=True, help="Image root directory.")
     parser.add_argument("--mask-root", type=Path, default=None, help="Optional separate mask root.")
-    parser.add_argument("--split", type=str, default="test", choices=("train", "val", "test"))
+    parser.add_argument("--split", type=str, default="test", help="Split name in manifest (e.g. test, test_hard, test_low_snr).")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--dataset", type=str, default="MIST")
     parser.add_argument("--backbone", type=str, default=None)
@@ -290,13 +346,14 @@ def main() -> None:
             augment=False,
             max_samples=args.max_samples,
         )
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=args.batch_size,
-            shuffle=False,
-            num_workers=args.num_workers,
-            collate_fn=streamyolo_collate_fn,
-        )
+        if len(val_ds) > 0:
+            val_loader = DataLoader(
+                val_ds,
+                batch_size=args.batch_size,
+                shuffle=False,
+                num_workers=args.num_workers,
+                collate_fn=streamyolo_collate_fn,
+            )
 
     meta = {
         "backbone": backbone,
@@ -315,6 +372,7 @@ def main() -> None:
         device=device,
         run_name=run_name,
         dataset_name=args.dataset,
+        split_name=args.split,
         meta=meta,
         conf_thre=args.conf_thre,
         nms_thre=args.nms_thre,
@@ -334,9 +392,9 @@ def main() -> None:
 
     cd = result["metrics"]["center_distance"]
     print(
-        f"[{run_name} | {args.dataset}] thr={result['threshold']:.3f} "
+        f"[{run_name} | {args.dataset}:{args.split}] thr={result['threshold']:.3f} "
         f"Pd={cd['Pd']:.4f} Fa/frame={cd['Fa_per_frame']:.4f} "
-        f"F1={cd['f1']:.4f} center_dist={cd['mean_center_dist_px']}"
+        f"F1={cd['f1']:.4f} AP={cd['AP']:.4f} center_dist={cd['mean_center_dist_px']}"
     )
     print(json.dumps(result["benchmark"], indent=2))
 
