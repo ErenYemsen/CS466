@@ -13,6 +13,11 @@ import torch
 from torch.utils.data import DataLoader
 import yaml
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:  # pragma: no cover
+    tqdm = None
+
 from eval.metrics import BoxDetectionEvaluator
 from streamyolo.dataset import (
     StreamYOLOIRSTDDataset,
@@ -179,16 +184,17 @@ def train_streamyolo(
         best_score = float(ckpt.get("best_score", -1.0))
         epochs_no_improve = int(ckpt.get("epochs_no_improve", 0))
         history = list(ckpt.get("history", []))
-        print(f"Resumed '{run_name}' from epoch {start_epoch} (best_score={best_score:.4f})")
+        print(f"Resumed '{run_name}' from epoch {start_epoch} (best_score={best_score:.4f})", flush=True)
     elif pretrained is not None:
         if pretrained.exists():
             report = load_pretrained_weights(model, pretrained, map_location=device)
             print(
                 f"Loaded pretrained weights from {pretrained}: "
-                f"{report['loaded']} tensors loaded, {len(report['skipped_shape'])} shape-skipped"
+                f"{report['loaded']} tensors loaded, {len(report['skipped_shape'])} shape-skipped",
+                flush=True,
             )
         else:
-            print(f"WARNING: --pretrained path not found: {pretrained} (training from scratch)")
+            print(f"WARNING: --pretrained path not found: {pretrained} (training from scratch)", flush=True)
 
     stopped_early = False
     for epoch in range(start_epoch, epochs):
@@ -198,7 +204,18 @@ def train_streamyolo(
         running_reg = torch.zeros((), device=device, dtype=torch.float32)
         steps = 0
 
-        for batch in train_loader:
+        train_iter = (
+            tqdm(
+                train_loader,
+                desc=f"Epoch {epoch + 1}/{epochs} [train]",
+                dynamic_ncols=True,
+                leave=False,
+                mininterval=0.5,
+            )
+            if tqdm is not None
+            else train_loader
+        )
+        for batch in train_iter:
             inputs = batch["inputs"].to(device, non_blocking=True)
             targets = batch["targets"].to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -219,6 +236,11 @@ def train_streamyolo(
             running_loss += torch.nan_to_num(loss.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
             running_reg += torch.nan_to_num(loss_dict["reg_loss"].detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
             steps += 1
+            if tqdm is not None and (steps % 20 == 0 or steps == len(train_loader)):
+                train_iter.set_postfix(
+                    loss=f"{float(running_loss.item()) / steps:.4f}",
+                    refresh=False,
+                )
 
         scheduler.step()
         avg_loss = float(running_loss.item()) / max(1, steps)
@@ -227,7 +249,11 @@ def train_streamyolo(
 
         t_val_start = time.perf_counter()
         val_records = collect_streamyolo_predictions(
-            model, val_loader, device=device, conf_thre=conf_thre
+            model,
+            val_loader,
+            device=device,
+            conf_thre=conf_thre,
+            progress_desc=f"Epoch {epoch + 1}/{epochs} [val]",
         )
         ev = BoxDetectionEvaluator(criterion="center_distance", threshold=3.0, nwd_c=nwd_c)
         for rec in val_records:
@@ -259,7 +285,8 @@ def train_streamyolo(
         print(
             f"Epoch {epoch + 1}/{epochs} | loss={avg_loss:.4f} | "
             f"val_Pd={val_metrics['Pd']:.4f} val_Fa={val_metrics['Fa_per_frame']:.4f} "
-            f"val_F1={val_metrics['f1']:.4f} | train={t_train:.1f}s val={t_val:.1f}s"
+            f"val_F1={val_metrics['f1']:.4f} | train={t_train:.1f}s val={t_val:.1f}s",
+            flush=True,
         )
 
         improved = val_score > best_score
@@ -300,7 +327,7 @@ def train_streamyolo(
 
         if should_stop:
             stopped_early = True
-            print(f"Early stopping triggered at epoch {epoch + 1} (patience={patience}).")
+            print(f"Early stopping triggered at epoch {epoch + 1} (patience={patience}).", flush=True)
             break
 
     history_path = output_dir / "train_history.json"
