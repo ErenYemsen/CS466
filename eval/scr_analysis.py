@@ -77,6 +77,9 @@ def compute_target_scr(
 
     mu_b = float(np.mean(bg_pixels))
     sigma_b = float(np.std(bg_pixels))
+    # Guard constant-background patches (sigma_b == 0) from exploding to 1e6.
+    if sigma_b < eps:
+        return 0.0 if abs(mu_t - mu_b) < eps else float(abs(mu_t - mu_b))
     return abs(mu_t - mu_b) / (sigma_b + eps)
 
 
@@ -147,6 +150,77 @@ def plot_scr_comparison(
     ax.set_ylabel("Miss Rate (%)")
     ax.set_title(title)
     ax.set_ylim(0.0, 105.0)
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    ax.legend()
+    fig.tight_layout()
+
+    if save_path is not None:
+        out = Path(save_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, dpi=200)
+    return fig
+
+
+def analyze_false_alarms_by_scr(
+    fp_records_with_scr: Sequence[Mapping[str, Any]],
+    total_frames: int,
+    bins: Sequence[float] = (0.0, 2.0, 5.0, 10.0, float("inf")),
+) -> list[dict[str, Any]]:
+    """Aggregate false-alarm (FP) counts, shares, and Fa/frame across local SCR ranges."""
+    if len(bins) < 2:
+        raise ValueError("bins must contain at least two edges")
+
+    total_fp = len(fp_records_with_scr)
+    frames_denom = max(1, int(total_frames))
+    results: list[dict[str, Any]] = []
+    for i in range(len(bins) - 1):
+        low, high = float(bins[i]), float(bins[i + 1])
+        label = f"[{low:g}, inf)" if np.isinf(high) else f"[{low:g}, {high:g})"
+        in_bin = [
+            rec
+            for rec in fp_records_with_scr
+            if low <= float(rec["scr"]) < high
+        ]
+        fp_count = len(in_bin)
+        results.append({
+            "bin_label": label,
+            "low": low,
+            "high": high,
+            "fp_count": fp_count,
+            "fp_share": float(fp_count / total_fp) if total_fp > 0 else 0.0,
+            "Fa_per_frame": float(fp_count / frames_denom),
+        })
+    return results
+
+
+def plot_scr_false_alarms(
+    model_fp_scr_results: Mapping[str, Sequence[Mapping[str, Any]]],
+    save_path: str | Path | None = None,
+    title: str = "False Alarms per Frame across SCR Ranges",
+) -> Any:
+    """Plot grouped false-alarm rates (Fa/frame) by SCR bin across models."""
+    import matplotlib.pyplot as plt
+
+    model_names = list(model_fp_scr_results.keys())
+    if not model_names:
+        raise ValueError("model_fp_scr_results cannot be empty")
+
+    bin_labels = [row["bin_label"] for row in model_fp_scr_results[model_names[0]]]
+    x = np.arange(len(bin_labels))
+    width = 0.8 / max(1, len(model_names))
+
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    for idx, model_name in enumerate(model_names):
+        rows = model_fp_scr_results[model_name]
+        fa_vals = [float(row["Fa_per_frame"]) for row in rows]
+        offset = (idx - (len(model_names) - 1) / 2.0) * width
+        ax.bar(x + offset, fa_vals, width=width, label=model_name)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(bin_labels)
+    ax.set_xlabel("False-Alarm Local Signal-to-Clutter Ratio (SCR) Range")
+    ax.set_ylabel("False Alarms per Frame (Fa/frame)")
+    ax.set_title(title)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
     ax.legend()
     fig.tight_layout()

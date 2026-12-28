@@ -16,8 +16,9 @@ import re
 from typing import Any, Mapping, Sequence
 
 DEFAULT_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
-IMAGE_SUBDIR_CANDIDATES = ("images", "img", "imgs", "frames")
+IMAGE_SUBDIR_CANDIDATES = ("images", "image", "img", "imgs", "frames")
 MASK_SUBDIR_CANDIDATES = ("masks", "mask", "gt", "gts", "labels", "annotations")
+NUDT_MIRSDT_LOW_SNR_IDS = frozenset({"47", "56", "59", "76", "92", "101", "105", "119"})
 
 
 def _natural_sort_key(text: str) -> list[int | str]:
@@ -417,9 +418,75 @@ def load_split_manifest(path: str | Path) -> dict[str, Any]:
     return manifest
 
 
+def _extract_trailing_int_id(seq_name: str) -> str | None:
+    match = re.search(r"(\d+)$", seq_name.strip())
+    return str(int(match.group(1))) if match else None
+
+
+def create_nudt_mirsdt_split(
+    all_seq_names: Sequence[str],
+    test_seq_names: Sequence[str] | None = None,
+    low_snr_seq_names: Sequence[str] | None = None,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Create a NUDT-MIRSDT split manifest for zero-shot testing (and optional finetuning).
+
+    When ``test_seq_names`` is omitted, all discovered sequences are placed in ``test``
+    (zero-shot cross-dataset evaluation). Sequences matching official ``SNR <= 3`` IDs
+    (``[47, 56, 59, 76, 92, 101, 105, 119]``) are automatically grouped under
+    ``splits["test_low_snr"]``.
+    """
+    unique_all = sorted(set(all_seq_names), key=_natural_sort_key)
+    if len(unique_all) != len(all_seq_names):
+        raise ValueError("Duplicate sequence names found in all_seq_names")
+
+    if test_seq_names is None:
+        train_seqs: list[str] = []
+        val_seqs: list[str] = []
+        test_seqs = list(unique_all)
+    else:
+        test_seqs = sorted(set(test_seq_names), key=_natural_sort_key)
+        train_pool = [s for s in unique_all if s not in set(test_seqs)]
+        if len(train_pool) > 1:
+            rng = random.Random(seed)
+            shuffled = list(train_pool)
+            rng.shuffle(shuffled)
+            val_count = max(1, round(len(shuffled) * val_ratio))
+            val_seqs = sorted(shuffled[:val_count], key=_natural_sort_key)
+            train_seqs = sorted(shuffled[val_count:], key=_natural_sort_key)
+        else:
+            train_seqs = train_pool
+            val_seqs = []
+
+    _validate_disjoint_splits(train_seqs, val_seqs, test_seqs)
+
+    if low_snr_seq_names is not None:
+        low_snr_set = set(low_snr_seq_names)
+        test_low_snr = sorted([s for s in test_seqs if s in low_snr_set], key=_natural_sort_key)
+    else:
+        test_low_snr = sorted(
+            [s for s in test_seqs if _extract_trailing_int_id(s) in NUDT_MIRSDT_LOW_SNR_IDS],
+            key=_natural_sort_key,
+        )
+
+    counts = {"train": len(train_seqs), "val": len(val_seqs), "test": len(test_seqs)}
+    splits_dict: dict[str, list[str]] = {"train": train_seqs, "val": val_seqs, "test": test_seqs}
+    if test_low_snr:
+        splits_dict["test_low_snr"] = test_low_snr
+        counts["test_low_snr"] = len(test_low_snr)
+
+    return {
+        "dataset": "NUDT-MIRSDT",
+        "seed": seed,
+        "counts": counts,
+        "splits": splits_dict,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate deterministic sequence splits.")
-    parser.add_argument("--dataset", choices=("mist", "irdst"), required=True)
+    parser.add_argument("--dataset", choices=("mist", "irdst", "nudt_mirsdt"), required=True)
     parser.add_argument("--root", type=Path, required=True, help="Dataset image root directory.")
     parser.add_argument(
         "--test-root",
@@ -438,6 +505,24 @@ def _parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional separate test mask root directory for MIST.",
+    )
+    parser.add_argument(
+        "--train-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST training sequence IDs (defaults to <root>/train.txt).",
+    )
+    parser.add_argument(
+        "--test-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST test sequence IDs (defaults to <root>/val_all.txt or test.txt).",
+    )
+    parser.add_argument(
+        "--hard-list",
+        type=Path,
+        default=None,
+        help="Optional text file listing official MIST-Hard sequence IDs (defaults to <root>/val_hard.txt if present).",
     )
     parser.add_argument(
         "--scene-map",
@@ -464,46 +549,132 @@ def _prefix_relative_paths(
     return {k: [f"{rel_prefix}/{p}" for p in v] for k, v in seqs.items()}
 
 
+def _read_sequence_list(path: Path) -> list[str]:
+    """Read non-empty sequence IDs from a newline-delimited text file."""
+    seen: set[str] = set()
+    items: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        seq = raw.strip()
+        if seq and seq not in seen:
+            seen.add(seq)
+            items.append(seq)
+    return items
+
+
+def _find_first_subdir(root: Path, candidates: Sequence[str]) -> Path | None:
+    for name in candidates:
+        sub = root / name
+        if sub.is_dir():
+            return sub
+    return None
+
+
 def main() -> None:
     args = _parse_args()
     if args.dataset == "mist":
         if args.test_root is None:
-            raise SystemExit("For --dataset mist, provide --root (train) and --test-root (test).")
-        train_seqs = discover_sequences(args.root)
-        test_seqs = discover_sequences(args.test_root)
-        manifest = create_mist_split(
-            list(train_seqs.keys()),
-            list(test_seqs.keys()),
-            val_ratio=args.val_ratio,
-            seed=args.seed,
-        )
-        img_base = Path(os.path.commonpath([args.root.resolve(), args.test_root.resolve()]))
-        manifest["frames"] = {
-            **_prefix_relative_paths(train_seqs, args.root, img_base),
-            **_prefix_relative_paths(test_seqs, args.test_root, img_base),
-        }
+            train_list_path = args.train_list or (args.root / "train.txt")
+            if args.test_list is not None:
+                test_list_path = args.test_list
+            elif (args.root / "val_all.txt").is_file():
+                test_list_path = args.root / "val_all.txt"
+            else:
+                test_list_path = args.root / "test.txt"
 
-        train_mask_root = args.mask_root if args.mask_root is not None else args.root
-        test_mask_root = args.test_mask_root if args.test_mask_root is not None else args.test_root
-        train_masks = (
-            discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
-            if args.mask_root is not None
-            else discover_mask_sequences(args.root, require_explicit_subdir=True)
-        )
-        test_masks = (
-            discover_mask_sequences(args.test_mask_root, require_explicit_subdir=False)
-            if args.test_mask_root is not None
-            else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
-        )
-        if train_masks and test_masks:
-            mask_base = Path(os.path.commonpath([train_mask_root.resolve(), test_mask_root.resolve()]))
-            aligned_train = align_sequence_masks(train_seqs, train_masks)
-            aligned_test = align_sequence_masks(test_seqs, test_masks)
-            manifest["masks"] = {
-                **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
-                **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
+            if not train_list_path.is_file() or not test_list_path.is_file():
+                raise SystemExit(
+                    "For --dataset mist, either provide --root <MIST> containing train.txt & val_all.txt "
+                    "(or --train-list/--test-list), or provide both --root (train) and --test-root (test)."
+                )
+
+            img_dir = _find_first_subdir(args.root, IMAGE_SUBDIR_CANDIDATES) or args.root
+            all_seqs = discover_sequences(img_dir)
+            train_ids = _read_sequence_list(train_list_path)
+            test_ids = _read_sequence_list(test_list_path)
+
+            missing = [s for s in (*train_ids, *test_ids) if s not in all_seqs]
+            if missing:
+                raise SystemExit(
+                    f"MIST sequence IDs listed in txt files were not found under {img_dir}: {missing[:10]}"
+                )
+
+            manifest = create_mist_split(
+                train_ids,
+                test_ids,
+                val_ratio=args.val_ratio,
+                seed=args.seed,
+            )
+
+            hard_list_path = args.hard_list or (args.root / "val_hard.txt")
+            if hard_list_path.is_file():
+                hard_ids = _read_sequence_list(hard_list_path)
+                missing_hard = [s for s in hard_ids if s not in all_seqs]
+                if missing_hard:
+                    raise SystemExit(
+                        f"MIST-Hard sequence IDs not found under {img_dir}: {missing_hard[:10]}"
+                    )
+                leak_hard = sorted(
+                    set(hard_ids) & (set(manifest["splits"]["train"]) | set(manifest["splits"]["val"]))
+                )
+                if leak_hard:
+                    raise SystemExit(
+                        f"MIST-Hard sequence IDs overlap train/val split: {leak_hard[:10]}"
+                    )
+                manifest["splits"]["test_hard"] = hard_ids
+                manifest["counts"]["test_hard"] = len(hard_ids)
+
+            used_seqs = {s: all_seqs[s] for s in (*train_ids, *test_ids)}
+            manifest["frames"] = _prefix_relative_paths(used_seqs, img_dir, args.root)
+
+            mask_dir = (
+                args.mask_root
+                if args.mask_root is not None
+                else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
+            )
+            if mask_dir is not None:
+                all_masks = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
+                if all_masks:
+                    aligned_masks = align_sequence_masks(used_seqs, all_masks)
+                    try:
+                        manifest["masks"] = _prefix_relative_paths(aligned_masks, mask_dir, args.root)
+                    except ValueError:
+                        manifest["masks"] = aligned_masks
+        else:
+            train_seqs = discover_sequences(args.root)
+            test_seqs = discover_sequences(args.test_root)
+            manifest = create_mist_split(
+                list(train_seqs.keys()),
+                list(test_seqs.keys()),
+                val_ratio=args.val_ratio,
+                seed=args.seed,
+            )
+            img_base = Path(os.path.commonpath([args.root.resolve(), args.test_root.resolve()]))
+            manifest["frames"] = {
+                **_prefix_relative_paths(train_seqs, args.root, img_base),
+                **_prefix_relative_paths(test_seqs, args.test_root, img_base),
             }
-    else:
+
+            train_mask_root = args.mask_root if args.mask_root is not None else args.root
+            test_mask_root = args.test_mask_root if args.test_mask_root is not None else args.test_root
+            train_masks = (
+                discover_mask_sequences(args.mask_root, require_explicit_subdir=False)
+                if args.mask_root is not None
+                else discover_mask_sequences(args.root, require_explicit_subdir=True)
+            )
+            test_masks = (
+                discover_mask_sequences(args.test_mask_root, require_explicit_subdir=False)
+                if args.test_mask_root is not None
+                else discover_mask_sequences(args.test_root, require_explicit_subdir=True)
+            )
+            if train_masks and test_masks:
+                mask_base = Path(os.path.commonpath([train_mask_root.resolve(), test_mask_root.resolve()]))
+                aligned_train = align_sequence_masks(train_seqs, train_masks)
+                aligned_test = align_sequence_masks(test_seqs, test_masks)
+                manifest["masks"] = {
+                    **_prefix_relative_paths(aligned_train, train_mask_root, mask_base),
+                    **_prefix_relative_paths(aligned_test, test_mask_root, mask_base),
+                }
+    elif args.dataset == "irdst":
         seqs = discover_sequences(args.root)
         scene_map = None
         if args.scene_map is not None:
@@ -526,6 +697,65 @@ def main() -> None:
         )
         if mask_seqs:
             manifest["masks"] = align_sequence_masks(seqs, mask_seqs)
+    elif args.dataset == "nudt_mirsdt":
+        img_dir = _find_first_subdir(args.root, IMAGE_SUBDIR_CANDIDATES) or args.root
+        seqs = discover_sequences(img_dir)
+
+        mask_dir = (
+            args.mask_root
+            if args.mask_root is not None
+            else _find_first_subdir(args.root, MASK_SUBDIR_CANDIDATES)
+        )
+        if mask_dir is not None:
+            mask_seqs = discover_mask_sequences(mask_dir, require_explicit_subdir=False)
+        else:
+            mask_seqs = discover_mask_sequences(args.root, require_explicit_subdir=True)
+
+        # Ignore non-sequence helper folders (e.g. 'trajectory/' visualizations) that lack masks.
+        if mask_seqs:
+            seqs = {k: v for k, v in seqs.items() if k in mask_seqs}
+
+        test_ids: list[str] | None = None
+        test_list_path = args.test_list or (args.root / "test.txt")
+        if test_list_path.is_file():
+            id_to_seq = {
+                _extract_trailing_int_id(k): k
+                for k in seqs.keys()
+                if _extract_trailing_int_id(k) is not None
+            }
+            matched: list[str] = []
+            seen_m: set[str] = set()
+            for raw_entry in _read_sequence_list(test_list_path):
+                first_part = raw_entry.replace("\\", "/").split("/")[0].strip()
+                cand = first_part if first_part in seqs else id_to_seq.get(_extract_trailing_int_id(first_part) or "")
+                if cand and cand not in seen_m:
+                    seen_m.add(cand)
+                    matched.append(cand)
+            if matched:
+                test_ids = matched
+
+        low_snr_ids: list[str] | None = None
+        if args.hard_list is not None and args.hard_list.is_file():
+            low_snr_ids = _read_sequence_list(args.hard_list)
+
+        manifest = create_nudt_mirsdt_split(
+            list(seqs.keys()),
+            test_seq_names=test_ids,
+            low_snr_seq_names=low_snr_ids,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+        )
+        manifest["frames"] = _prefix_relative_paths(seqs, img_dir, args.root)
+
+        if mask_seqs:
+            aligned = align_sequence_masks(seqs, mask_seqs)
+            if mask_dir is not None:
+                try:
+                    manifest["masks"] = _prefix_relative_paths(aligned, mask_dir, args.root)
+                except ValueError:
+                    manifest["masks"] = aligned
+            else:
+                manifest["masks"] = aligned
 
     out_path = save_split_manifest(manifest, args.output)
     has_masks = "masks" in manifest
